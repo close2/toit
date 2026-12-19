@@ -71,6 +71,7 @@ TYPE_PRIMITIVE_BOOL(ec_verify)
 TYPE_PRIMITIVE_BYTE_ARRAY(ec_get_private_key_der)
 TYPE_PRIMITIVE_BYTE_ARRAY(ec_get_public_key_der)
 TYPE_PRIMITIVE_BYTE_ARRAY(ec_compute_shared_secret)
+TYPE_PRIMITIVE_BOOL(constant_time_equals)
 
 }  // namespace toit::compiler
 }  // namespace toit

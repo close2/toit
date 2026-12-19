@@ -76,6 +76,7 @@ namespace toit {
   fn(AeadContext)                       \
   fn(TlsHandshakeToken)                 \
   fn(EspNowResource)                    \
+  fn(BleHciResource)                    \
   fn(MbedTlsSocket)                     \
   fn(RsaGenerationResource)             \
   fn(DvpResource)                       \
@@ -115,6 +116,7 @@ namespace toit {
   fn(RpcResourceGroup)                  \
   fn(MbedTlsResourceGroup)              \
   fn(UdpResourceGroup)                  \
+  fn(BleHciResourceGroup)               \
   fn(UartResourceGroup)                 \
   fn(StdinResourceGroup)                \
   fn(TerminalResizeResourceGroup)       \

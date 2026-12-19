@@ -30,6 +30,9 @@
 #include <mbedtls/private/ecdsa.h>
 #include <mbedtls/private/ecp.h>
 #include <mbedtls/private/rsa.h>
+extern "C" {
+#include "mbedtls/constant_time.h"
+}
 
 #include "aes.h"
 #include "objects.h"
@@ -61,6 +64,15 @@
 namespace toit {
 
 MODULE_IMPLEMENTATION(crypto, MODULE_CRYPTO)
+
+PRIMITIVE(constant_time_equals) {
+  ARGS(Blob, first, Blob, second);
+  // Length is public. Avoid passing potentially null empty-buffer pointers.
+  if (first.length() != second.length()) return BOOL(false);
+  if (first.length() == 0) return BOOL(true);
+  return BOOL(mbedtls_ct_memcmp(first.address(), second.address(), first.length()) == 0);
+}
+
 
 PRIMITIVE(sha1_start) {
   ARGS(SimpleResourceGroup, group);
@@ -1526,6 +1538,18 @@ PRIMITIVE(rsa_decrypt) {
   return result;
 }
 
+// Mbed TLS 4 rejects invalid EC public points while parsing
+// (MBEDTLS_ERR_PK_INVALID_PUBKEY) or in the key agreement
+// (PSA_ERROR_INVALID_ARGUMENT). Report both as MBEDTLS_ERR_ECP_INVALID_KEY,
+// whose message protocol code relies on (the BLE pairing rejects invalid
+// peer keys with it).
+static int ec_invalid_point_error(int err) {
+  if (err == MBEDTLS_ERR_PK_INVALID_PUBKEY || err == PSA_ERROR_INVALID_ARGUMENT) {
+    return MBEDTLS_ERR_ECP_INVALID_KEY;
+  }
+  return err;
+}
+
 static Object* ec_get_der_helper(Process* process, ByteArray* result, Blob key, Blob password, bool is_private) {
   mbedtls_pk_context pk;
   mbedtls_pk_init(&pk);
@@ -1536,7 +1560,9 @@ static Object* ec_get_der_helper(Process* process, ByteArray* result, Blob key, 
     ret = rsa_parse_key_from_blob(&pk, key, password, true, process);
   } else {
     ret = rsa_parse_key_from_blob(&pk, key, Blob(), true, process);
-    if (ret != 0) ret = rsa_parse_key_from_blob(&pk, key, Blob(), false, process);
+    if (ret != 0) {
+      ret = ec_invalid_point_error(rsa_parse_key_from_blob(&pk, key, Blob(), false, process));
+    }
   }
   if (ret != 0) {
     result->resize_external(process, 0);
@@ -1706,7 +1732,7 @@ PRIMITIVE(ec_compute_shared_secret) {
 
   ret = rsa_parse_key_from_blob(&pk_pub, public_key_der, Blob(), false, process);
   if (ret != 0) {
-    return mbedtls_error(process, ret);
+    return mbedtls_error(process, ec_invalid_point_error(ret));
   }
 
   psa_key_type_t prv_type = mbedtls_pk_get_key_type(&pk_prv);
@@ -1735,7 +1761,7 @@ PRIMITIVE(ec_compute_shared_secret) {
                                               ByteArray::Bytes(result).address(),
                                               GLEN_MAX, &actual_len);
   if (status != PSA_SUCCESS) {
-    return mbedtls_error(process, status);
+    return mbedtls_error(process, ec_invalid_point_error(status));
   }
 
   result->resize_external(process, actual_len);

@@ -22,6 +22,7 @@
 #include <mbedtls/error.h>
 #include <mbedtls/platform.h>
 #include <mbedtls/private/bignum.h>
+#include <mbedtls/private/ecp.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509.h>
 
@@ -49,7 +50,11 @@ bool is_mbedtls_malloc_failure(int err) {
 }
 
 void mbedtls_error_message(int err, char* buffer, size_t buffer_length) {
-  if (((-err) & 0xff80) == -MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED) {
+  // Protocol code distinguishes invalid EC points from allocation/internal
+  // failures. Keep this exact message even without the full strerror table.
+  if (err == MBEDTLS_ERR_ECP_INVALID_KEY) {
+    strncpy(buffer, "ECP - Invalid private or public key", buffer_length);
+  } else if (((-err) & 0xff80) == -MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED) {
     strncpy(buffer, "No root certificate provided.\n", buffer_length);
   }
 #ifdef TOIT_EMBEDDED

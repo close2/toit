@@ -39,6 +39,7 @@ constexpr int MAX_QUEUE_SET_SIZE =
     ESPNOW_EVENT_QUEUE_SIZE +
     SPI_EVENT_QUEUE_SIZE +
     DVP_EVENT_QUEUE_SIZE +
+    BLE_HCI_QUEUE_SIZE +
     1;
 
 EventQueueEventSource* EventQueueEventSource::instance_ = null;
