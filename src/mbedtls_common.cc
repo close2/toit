@@ -85,8 +85,11 @@ void* tagging_mbedtls_calloc(size_t nelem, size_t size) {
   if (total_size > 256 * 1024) return null;
   HeapTagScope scope(ITERATE_CUSTOM_TAGS + BIGNUM_MALLOC_TAG);
   void* result = calloc(1, total_size);
+  // On a thread of the VM that is not a scheduler thread (the TLS thread,
+  // the NimBLE host under LE Secure Connections pairing) the collection
+  // runs on a scheduler thread while this one waits (bounded).
   if (!result && VM::current() != null && Thread::try_current() != null) {
-    VM::current()->scheduler()->gc(null, /* malloc_failed = */ true, /* try_hard = */ true);
+    VM::current()->scheduler()->gc_on_scheduler_thread();
     result = calloc(1, total_size);
   }
   return result;
