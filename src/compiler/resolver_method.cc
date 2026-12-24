@@ -4021,11 +4021,13 @@ resolution::ExpressionView MethodResolver::_assign_instance_member(const Assignm
   resolution::ExpressionView ir_value;
   if (is_compound) {
     auto no_args = List<resolution::ExpressionView>();
-    auto old_value = store_old(
-        resolution::make<resolution::CallVirtualInfo>(create_receiver(),
+    auto getter_call = resolution::make<resolution::CallVirtualInfo>(create_receiver(),
                              CallShape::for_instance_call_no_named(no_args),
                              no_args,
-                             node.selection_range()));
+                             node.selection_range());
+    // Same as for the setter below.
+    (*ir_to_ast_map_)[getter_call] = node.left();
+    auto old_value = store_old(getter_call);
     ir_value = _compound_assignment(node, old_value);
     if (ir_value->is_block()) {
       report_error(node.right(), "Can't assign block to instance member");
