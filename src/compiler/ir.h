@@ -1578,16 +1578,20 @@ class Dot : public Node {
 /// The selector of the node is the target of the operation.
 class LspSelectionDot : public Dot {
  public:
-  LspSelectionDot(Expression* receiver, Symbol selector, Symbol name)
+  LspSelectionDot(Expression* receiver, Symbol selector, Symbol name, Source::Range name_range)
       : Dot(receiver, selector)
-      , name_(name) {}
+      , name_(name)
+      , name_range_(name_range) {}
   IMPLEMENTS(LspSelectionDot)
 
   bool is_for_named() const { return name_.is_valid(); }
+  /// The name of the named argument, if the selection [is_for_named].
   Symbol name() const { return name_; }
+  Source::Range name_range() const { return name_range_; }
 
  private:
   Symbol name_;
+  Source::Range name_range_;
 };
 
 class ReferenceLocal : public Reference {

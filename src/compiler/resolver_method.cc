@@ -2869,7 +2869,10 @@ void MethodResolver::_visit_potential_call_dot(ast::Dot* ast_dot,
     ir::Dot* ir_dot;
     if (ast_dot->name()->is_LspSelection() || named_lsp_selection != null) {
       Symbol lsp_name = named_lsp_selection == null ? Symbol::invalid() : named_lsp_selection->data();
-      ir_dot = zone_new<ir::LspSelectionDot>(receiver, selector, lsp_name);
+      auto lsp_name_range = named_lsp_selection == null
+          ? Source::Range::invalid()
+          : named_lsp_selection->selection_range();
+      ir_dot = zone_new<ir::LspSelectionDot>(receiver, selector, lsp_name, lsp_name_range);
     } else {
       ir_dot = zone_new<ir::Dot>(receiver, selector);
     }
@@ -3875,7 +3878,10 @@ ir::Expression* MethodResolver::_assign_dot(ast::Binary* node,
 
   auto create_dot = [&](ir::Expression* receiver, Symbol selector) {
     if (dot->name()->is_LspSelection()) {
-      ir::Dot* result = zone_new<ir::LspSelectionDot>(receiver, selector, Symbol::invalid());
+      ir::Dot* result = zone_new<ir::LspSelectionDot>(receiver,
+                                                         selector,
+                                                         Symbol::invalid(),
+                                                         Source::Range::invalid());
       return result;
     } else {
       return zone_new<ir::Dot>(receiver, selector);

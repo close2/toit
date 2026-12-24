@@ -112,7 +112,15 @@ class FindReferencesHandler : public LspSelectionHandler {
 
   void definition(ir::Node* ir_node, Source::Range name_range) override;
 
+  /// Returns the target the cursor is on.
+  ///
+  /// Must only be called after the resolution has finished, as some targets
+  /// aren't fully resolved when the handler is called.
   ir::Node* target() const;
+
+  /// Returns the virtual call the cursor is on, or null if it isn't on one.
+  ir::CallVirtual* cursor_call() const { return cursor_call_; }
+
   /// Returns the source range at the cursor position (the usage site).
   ///
   /// This is the range of the identifier the user clicked on, which may
@@ -139,6 +147,7 @@ class FindReferencesHandler : public LspSelectionHandler {
 
   SourceManager* source_manager_;
   ir::Node* target_ = null;
+  ir::CallVirtual* cursor_call_ = null;
   // The method of a named argument, if the parameters of the method weren't
   // resolved yet when the argument was encountered.
   ir::Method* named_argument_method_ = null;
@@ -157,6 +166,19 @@ bool is_unnamed_constructor_or_factory(ir::Method* method);
 /// type annotations, field-storing parameters, show/export clauses,
 /// and toitdoc references.
 ///
+/// The program must be type-checked. The [receiver_classes] are the static
+/// classes of the receivers of virtual calls. A call on a typed receiver is
+/// a reference if the class of the receiver can reach the target. Calls on
+/// untyped receivers are matched by name and shape, and, if that is
+/// ambiguous, by the proximity of the call to the target.
+///
+/// If [only_editable] is true, then nothing is emitted if the target, or a
+/// declaration that must have the same name (like an overridden method), is
+/// in the SDK or in a non-path package. This is the mode that is used for
+/// renaming.
+///
+/// Each emitted location is marked as declaration or as use.
+///
 /// Does not return — calls exit(0) after emitting all references.
 void find_and_emit_all_references(
     ir::Node* target,
@@ -167,7 +189,8 @@ void find_and_emit_all_references(
     LspProtocol* protocol,
     ToitdocRegistry* toitdocs,
     const std::vector<Resolver::ShowExportReference>& show_export_references,
-    const std::vector<Resolver::ClassHierarchyReference>& class_hierarchy_references);
+    const std::vector<Resolver::ClassHierarchyReference>& class_hierarchy_references,
+    bool only_editable);
 
 } // namespace toit::compiler
 } // namespace toit
