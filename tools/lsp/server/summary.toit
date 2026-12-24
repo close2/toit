@@ -18,7 +18,7 @@ import .uri-path-translator
 import .protocol.document-symbol as lsp
 import .protocol.document as lsp
 import .toitdoc-node
-import .utils show interval-binary-search
+import .utils show interval-binary-search utf-16-size
 
 ERROR-NAME ::= "<Error>"
 safe-name_ name/string -> string:
@@ -821,10 +821,5 @@ class Lines:
       return lsp.Position 0 0
 
     last-hit_ = interval-binary-search offsets_ offset --try-first=last-hit_
-    // The protocol counts UTF-16 code units.
-    character := 0
-    for i := offsets_[last-hit_]; i < offset; i++:
-      byte := text_.at i --raw
-      is-continuation-byte := byte & 0b1100_0000 == 0b1000_0000
-      if not is-continuation-byte: character += byte >= 0b1111_0000 ? 2 : 1
-    return lsp.Position last-hit_ character
+    // LSP positions count UTF-16 code units.
+    return lsp.Position last-hit_ (utf-16-size text_ offsets_[last-hit_] offset)
