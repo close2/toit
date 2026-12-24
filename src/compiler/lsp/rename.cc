@@ -169,7 +169,8 @@ class VirtualCallFilter {
  public:
   static VirtualCallFilter build(ir::Node* target,
                                  ir::Program* program,
-                                 SourceManager* source_manager);
+                                 SourceManager* source_manager,
+                                 bool only_editable);
 
   // The receiver class is null if the receiver has type 'any'.
   bool should_include(ir::CallVirtual* node, ir::Class* receiver_class) const;
@@ -213,10 +214,12 @@ class RenameTargets {
  public:
   RenameTargets(ir::Program* program,
                 SourceManager* source_manager,
-                UnorderedMap<ir::Node*, ast::Node*>& ir_to_ast)
+                UnorderedMap<ir::Node*, ast::Node*>& ir_to_ast,
+                bool only_editable)
       : program_(program)
       , source_manager_(source_manager)
-      , ir_to_ast_(ir_to_ast) {}
+      , ir_to_ast_(ir_to_ast)
+      , only_editable_(only_editable) {}
 
   void add(ir::Node* node);
 
@@ -246,6 +249,9 @@ class RenameTargets {
   ir::Program* program_;
   SourceManager* source_manager_;
   UnorderedMap<ir::Node*, ast::Node*>& ir_to_ast_;
+  // Whether the targets must be editable. If not, methods of the SDK have
+  // call filters as well.
+  bool only_editable_;
   Set<ir::Node*> nodes_;
   std::vector<VirtualCallFilter> call_filters_;
   std::vector<VirtualCallFilter> named_parameter_filters_;
@@ -286,6 +292,7 @@ class SuperCallVisitor : public ir::TraversingVisitor {
 class FindReferencesVisitor : public ir::TraversingVisitor {
  public:
   FindReferencesVisitor(ir::Node* target,
+                        const char* name,
                         const RenameTargets& targets,
                         SourceManager* source_manager,
                         UnorderedMap<ir::Node*, ast::Node*>& ir_to_ast_map,
@@ -306,7 +313,11 @@ class FindReferencesVisitor : public ir::TraversingVisitor {
 
   // Emits the part of the range that contains the name of the target.
   // Does nothing if the text at the range is something else.
-  void emit_range(const Source::Range& range);
+  //
+  // If is_declaration is true, the range is the name of a declaration (the
+  // target itself, or one that is linked to it, like an overriding method),
+  // and not a use of the target. The declarations must be emitted first.
+  void emit_range(const Source::Range& range, bool is_declaration = false);
 
   // Emits the types of the parameters that are the target class.
   void emit_parameter_types(List<ir::Parameter*> parameters);
@@ -324,6 +335,8 @@ class FindReferencesVisitor : public ir::TraversingVisitor {
   UnorderedMap<ir::Node*, ast::Node*>& ir_to_ast_map_;
   const UnorderedMap<ir::CallVirtual*, ir::Class*>& receiver_classes_;
   LspProtocol* protocol_;
+  // The names of the declarations that have been emitted.
+  std::vector<Source::Range> declaration_ranges_;
 };
 
 // Finds the 'continue.label' statements that refer to the call with the given
@@ -436,6 +449,7 @@ void FindReferencesHandler::call_virtual(ir::CallVirtual* node,
           }
           target_ = method;
           cursor_range_ = node->range();
+          cursor_call_ = node;
           return true;
         }
       }
@@ -451,6 +465,8 @@ void FindReferencesHandler::call_prefixed(ast::Dot* node,
                                           ir::Node* resolved2,
                                           List<ir::Node*> candidates,
                                           IterableScope* scope) {
+  // A cursor on the prefix of 'prefix.foo' is not on a reference to 'foo'.
+  if (node->receiver()->is_LspSelection()) return;
   call_static(node, resolved1, resolved2, candidates, scope, null);
 }
 
@@ -460,6 +476,12 @@ void FindReferencesHandler::call_class(ast::Dot* node,
                                        ir::Node* resolved2,
                                        List<ir::Node*> candidates,
                                        IterableScope* scope) {
+  // A cursor on the prefix of 'prefix.Class.member' is not on a reference to
+  // the member.
+  if (node->receiver()->is_Dot() &&
+      node->receiver()->as_Dot()->receiver()->is_LspSelection()) {
+    return;
+  }
   // When the LSP cursor is on the name part of a Class.member expression
   // (e.g., "bar" in "Foo.bar"), the resolver sometimes takes the LspSelection
   // fallback path and doesn't resolve the static member. Look up the named
@@ -601,8 +623,18 @@ void FindReferencesHandler::toitdoc_ref(ast::Node* node,
   // resolved target so that rename can proceed. Require exactly one
   // candidate for safety — rename is destructive, so we can't pick from
   // ambiguous overloads.
-  if (candidates.length() != 1) return;
-  target_ = unwrap_reference(candidates[0]);
+  // The getter and the setter of a field are the same target.
+  ir::Node* target = null;
+  for (auto candidate : candidates) {
+    auto* unwrapped = unwrap_reference(candidate);
+    if (unwrapped != null && unwrapped->is_FieldStub()) {
+      unwrapped = unwrapped->as_FieldStub()->field();
+    }
+    if (unwrapped == null || (target != null && unwrapped != target)) return;
+    target = unwrapped;
+  }
+  if (target == null) return;
+  target_ = target;
   cursor_range_ = node->selection_range();
 }
 
@@ -622,7 +654,8 @@ void FindReferencesHandler::handle_show_or_export(ast::Node* node, ResolutionEnt
 
 VirtualCallFilter VirtualCallFilter::build(ir::Node* target,
                                            ir::Program* program,
-                                           SourceManager* source_manager) {
+                                           SourceManager* source_manager,
+                                           bool only_editable) {
   VirtualCallFilter filter;
   filter.source_manager_ = source_manager;
 
@@ -637,7 +670,7 @@ VirtualCallFilter VirtualCallFilter::build(ir::Node* target,
 
   // SDK methods cannot be renamed — their source files are not
   // user-editable. Don't match virtual call sites for them.
-  if (is_sdk_target(target, source_manager)) return filter;
+  if (only_editable && is_sdk_target(target, source_manager)) return filter;
 
   filter.method_ = method;
 
@@ -778,7 +811,7 @@ const VirtualCallFilter* RenameTargets::add_filter(ir::Method* method,
   for (const auto& filter : *filters) {
     if (filter.covers(method)) return null;
   }
-  auto filter = VirtualCallFilter::build(method, program_, source_manager_);
+  auto filter = VirtualCallFilter::build(method, program_, source_manager_, only_editable_);
   if (!filter.is_active()) return null;
   filters->push_back(filter);
   return &filters->back();
@@ -926,6 +959,7 @@ ir::Method* RenameTargets::method_of(ir::Parameter* parameter) {
 // FindReferencesVisitor
 
 FindReferencesVisitor::FindReferencesVisitor(ir::Node* target,
+                                             const char* name,
                                              const RenameTargets& targets,
                                              SourceManager* source_manager,
                                              UnorderedMap<ir::Node*, ast::Node*>& ir_to_ast_map,
@@ -933,23 +967,33 @@ FindReferencesVisitor::FindReferencesVisitor(ir::Node* target,
                                              LspProtocol* protocol)
     : targets_(targets)
     , target_class_(target->is_Class() ? target->as_Class() : null)
-    , name_(target_name(target))
+    , name_(name)
     , source_manager_(source_manager)
     , ir_to_ast_map_(ir_to_ast_map)
     , receiver_classes_(receiver_classes)
     , protocol_(protocol) {}
 
-void FindReferencesVisitor::emit_range(const Source::Range& range) {
+void FindReferencesVisitor::emit_range(const Source::Range& range, bool is_declaration) {
   // The same location may be emitted multiple times. The LSP server
   // deduplicates them.
   auto name_range = trim_to_name(range, name_, source_manager_);
   if (!name_range.is_valid()) return;
+
+  // Some IR nodes that refer to a target have the range of its declaration.
+  // For example, the compiler generates references to typed parameters at
+  // the position of the parameter. These aren't uses of the target.
+  for (const auto& declaration_range : declaration_ranges_) {
+    if (declaration_range == name_range) return;
+  }
+  if (is_declaration) declaration_ranges_.push_back(name_range);
+
   auto from = source_manager_->compute_location(name_range.from());
   auto to = source_manager_->compute_location(name_range.to());
 
   protocol_->find_references()->emit(from.source->absolute_path(),
                                      from.line_number - 1, utf16_offset_in_line(from),
-                                     to.line_number - 1, utf16_offset_in_line(to));
+                                     to.line_number - 1, utf16_offset_in_line(to),
+                                     is_declaration);
 }
 
 void FindReferencesVisitor::visit_Reference(ir::Reference* node) {
@@ -1319,11 +1363,23 @@ static void emit_type_annotation_references(
 }
 
 // Emits toitdoc reference ranges for the target.
+//
+// The target class is null if the target isn't a class.
 static void emit_toitdoc_references(
     const RenameTargets& targets,
+    ir::Class* target_class,
     ToitdocRegistry* toitdocs,
     UnorderedMap<ir::Node*, ast::Node*>& ir_to_ast,
     FindReferencesVisitor& visitor) {
+  // A reference like `$Class.member` refers to the member, but its first
+  // part is a reference to the class.
+  auto is_member_of_target_class = [&](ir::Node* ref_target) {
+    if (target_class == null) return false;
+    if (ref_target->is_Method()) return ref_target->as_Method()->holder() == target_class;
+    if (ref_target->is_Field()) return ref_target->as_Field()->holder() == target_class;
+    return false;
+  };
+
   toitdocs->for_each([&](void* key, Toitdoc<ir::Node*> ir_toitdoc) {
     if (!ir_toitdoc.is_valid()) return;
     auto ir_refs = ir_toitdoc.refs();
@@ -1335,7 +1391,7 @@ static void emit_toitdoc_references(
       if (ref_target == null) continue;
       // FieldStub → Field redirect.
       if (ref_target->is_FieldStub()) ref_target = ref_target->as_FieldStub()->field();
-      if (targets.contains(ref_target)) {
+      if (targets.contains(ref_target) || is_member_of_target_class(ref_target)) {
         has_matching_ref = true;
         break;
       }
@@ -1366,7 +1422,8 @@ static void emit_toitdoc_references(
       auto* ref_target = ir_refs[i];
       if (ref_target == null) continue;
       if (ref_target->is_FieldStub()) ref_target = ref_target->as_FieldStub()->field();
-      if (!targets.contains(ref_target)) continue;
+      bool is_member = is_member_of_target_class(ref_target);
+      if (!targets.contains(ref_target) && !is_member) continue;
 
       auto* ast_ref_node = ast_refs[i];
       if (!ast_ref_node->is_ToitdocReference()) continue;
@@ -1374,6 +1431,18 @@ static void emit_toitdoc_references(
 
       auto* ref_target_expr = toitdoc_ref->target();
       if (ref_target_expr == null) continue;
+
+      if (is_member) {
+        // The member can also be referenced without the class (inside the
+        // class), or through a subclass. The emitted range is checked to be
+        // the name of the class.
+        if (!ref_target_expr->is_Dot()) continue;
+        auto* receiver = ref_target_expr->as_Dot()->receiver();
+        if (receiver->is_Identifier() || receiver->is_Dot()) {
+          visitor.emit_range(name_range(receiver));
+        }
+        continue;
+      }
 
       // For Dot expressions (e.g., `$Class.method`), emit only the part
       // that corresponds to the rename target.
@@ -1430,42 +1499,53 @@ void find_and_emit_all_references(
     LspProtocol* protocol,
     ToitdocRegistry* toitdocs,
     const std::vector<Resolver::ShowExportReference>& show_export_references,
-    const std::vector<Resolver::ClassHierarchyReference>& class_hierarchy_references) {
+    const std::vector<Resolver::ClassHierarchyReference>& class_hierarchy_references,
+    bool only_editable) {
   // When the target is a FieldStub (synthetic getter/setter), redirect to the
   // underlying Field. The user intends to rename the field.
   if (target->is_FieldStub()) {
     target = target->as_FieldStub()->field();
   }
 
-  // Operators cannot be meaningfully renamed.
+  // Operators cannot be meaningfully renamed. Their references are also
+  // not found, as the emitted ranges assume that the target is an identifier.
   if (target->is_Method() && is_operator_name(target->as_Method()->name())) exit(0);
-  // Unnamed constructors only have the keyword.
-  if (target->is_Method() && is_unnamed_constructor_or_factory(target->as_Method())) exit(0);
 
-  RenameTargets targets(program, source_manager, ir_to_ast);
+  // The name of the target as it is written at the references.
+  const char* name = target_name(target);
+  if (target->is_Method() && is_unnamed_constructor_or_factory(target->as_Method())) {
+    // Unnamed constructors only have the keyword, and can't be renamed.
+    if (only_editable) exit(0);
+    // They are referenced with the name of their class.
+    name = target->as_Method()->holder()->name().c_str();
+  }
+
+  RenameTargets targets(program, source_manager, ir_to_ast, only_editable);
   targets.add(target);
 
   // Refuse to rename symbols if one of the definitions isn't editable. That is
   // the case for the SDK and for non-path packages (e.g., git dependencies).
   // For example, a method that implements an interface of the SDK must keep its
   // name.
-  for (auto* node : targets.nodes()) {
-    if (is_sdk_target(node, source_manager)) exit(0);
-    auto* source = source_for_range(target_range(node), source_manager);
-    if (source == null) continue;
-    auto package = source->package();
-    if (package.is_valid() &&
-        package.id() != Package::ENTRY_PACKAGE_ID &&
-        !package.is_path_package()) {
-      exit(0);
+  if (only_editable) {
+    for (auto* node : targets.nodes()) {
+      if (is_sdk_target(node, source_manager)) exit(0);
+      auto* source = source_for_range(target_range(node), source_manager);
+      if (source == null) continue;
+      auto package = source->package();
+      if (package.is_valid() &&
+          package.id() != Package::ENTRY_PACKAGE_ID &&
+          !package.is_path_package()) {
+        exit(0);
+      }
     }
   }
 
-  FindReferencesVisitor visitor(target, targets, source_manager, ir_to_ast, receiver_classes, protocol);
+  FindReferencesVisitor visitor(target, name, targets, source_manager, ir_to_ast, receiver_classes, protocol);
 
   // Emit the definitions.
   for (auto* node : targets.nodes()) {
-    visitor.emit_range(definition_range(node, ir_to_ast));
+    visitor.emit_range(definition_range(node, ir_to_ast), true);
   }
 
   // Class-specific reference scanning.
@@ -1484,7 +1564,11 @@ void find_and_emit_all_references(
   }
 
   // Toitdoc reference scanning.
-  emit_toitdoc_references(targets, toitdocs, ir_to_ast, visitor);
+  emit_toitdoc_references(targets,
+                          target->is_Class() ? target->as_Class() : null,
+                          toitdocs,
+                          ir_to_ast,
+                          visitor);
 
   // Expression-level references (static, virtual, typechecks).
   visitor.visit(program);
