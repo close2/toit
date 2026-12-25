@@ -17,6 +17,7 @@ statemachine   Connection   implements Closable:
         deadline := null
         is-online: return false
         close: become offline
+        after   --s=30   --ms=( retries*100 ):   become failed
         run:
             link := connect address
             // Only if nobody else was faster.
@@ -35,6 +36,10 @@ statemachine   Connection   implements Closable:
                 else: become busy 0
         state busy count/int:
             is-online: return true
+            // Gives up.
+            after --m=5:
+                log "too slow"
+                become done
         state done:
     wait-online -> none: await: is-online
 
