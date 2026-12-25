@@ -149,6 +149,9 @@ depending on the build host's architecture, see paragraph [ESP32 tools](#esp32-t
 
 For builds targeting RISC-V, ARM32, or ARM64 hardware, see the [Other platforms README](README_OTHERPLATFORMS.md).
 
+For the nRF5340 Ebyte E83-2G4M03S-TB, see the [Zephyr port instructions](docs/nrf5340.md)
+for building, flashing, supported peripherals, and hardware test coverage.
+
 #### Windows
 
 If you are using Windows you can use Chocolatey to install the required dependencies.
@@ -174,7 +177,7 @@ make
 
 The Toit VM has a requirement for the [Espressif IoT Development Framework](https://idf.espressif.com/), both for Linux and ESP32 builds (for Linux it's for the [Mbed TLS](https://www.trustedfirmware.org/projects/mbed-tls/) implementation).
 
-We recommend you use Toitware's [ESP-IDF fork](https://github.com/toitware/esp-idf) that comes with a few changes:
+We recommend you use the [ESP-IDF fork maintained by Toit contributors](https://github.com/toitware/esp-idf) that comes with a few changes:
 
 * Custom malloc implementation
 * Allocation-fixes for UART, etc.

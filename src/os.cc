@@ -17,7 +17,7 @@
 
 #include <errno.h>
 #include <limits.h>
-#ifndef TOIT_EC618
+#if !defined(TOIT_EC618) && !defined(TOIT_ZEPHYR)
 #include <pthread.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -32,6 +32,7 @@ extern "C" {
   #include <stdio.h>
   #include "cmsis_os2.h"
   #include "osasys.h"
+  void slpManAonWdtFeed(void);
 }
 #endif
 
@@ -77,12 +78,15 @@ void OS::timespec_increment(timespec* ts, int64 ns) {
   if (ts->tv_nsec >= ns_per_second) {
     ts->tv_nsec -= ns_per_second;
     ts->tv_sec++;
+  } else if (ts->tv_nsec < 0) {
+    ts->tv_nsec += ns_per_second;
+    ts->tv_sec--;
   }
   ASSERT(ts->tv_nsec >= 0);
   ASSERT(ts->tv_nsec < ns_per_second);
 }
 
-#ifdef TOIT_EC618
+#if defined(TOIT_EC618) || defined(TOIT_ZEPHYR)
 bool OS::monotonic_gettime(int64* timestamp) {
   *timestamp = OS::get_system_time();
   return true;
@@ -116,12 +120,18 @@ void OS::reset_monotonic_time() {
 }
 
 void OS::feed_watchdog() {
-  // No-op on every platform. On the EC618 the scheduler used to feed the
-  // always-on (AON) watchdog here as a VM-liveness guard, but that was
-  // measurably pointless: the AON belongs to the platform — the CP core
-  // auto-feeds it every couple of seconds whenever a healthy CP runs (its
-  // target register slides forward with every AP-side feeder silent). The
-  // application watchdog is the software watchdog in primitive_ec618.cc.
+#if defined(TOIT_EC618) && CONFIG_TOIT_EC618_VM_WATCHDOG
+  // The vendor idle task feeds the AON watchdog through xpmuEnterTickless.
+  // A healthy CPU-bound VM can keep that idle task from running. Service the
+  // platform watchdog from the scheduler too; application deadlines remain
+  // the responsibility of watchdog_ec618.cc. Calls are serialized by the
+  // scheduler mutex. Throttle the slow-clock register access to once a second.
+  static uint32_t last_feed = 0;
+  uint32_t now = osKernelGetTickCount();
+  if (static_cast<uint32_t>(now - last_feed) < 1000) return;
+  last_feed = now;
+  slpManAonWdtFeed();
+#endif
 }
 
 #ifdef TOIT_EC618
@@ -139,7 +149,7 @@ bool OS::get_real_time(struct timespec* time) {
   time->tv_nsec = utc->UTCms * 1000000LL;
   return true;
 }
-#else
+#elif !defined(TOIT_ZEPHYR)
 bool OS::get_real_time(struct timespec* time) {
   if (clock_gettime(CLOCK_REALTIME, time) == 0) return true;
 
@@ -181,7 +191,7 @@ AlignedMemory::~AlignedMemory() {
   }
 }
 
-#ifndef TOIT_FREERTOS
+#ifndef TOIT_EMBEDDED
 
 OS::HeapMemoryRange OS::single_range_ = { 0 };
 
@@ -304,6 +314,6 @@ OS::HeapMemoryRange OS::get_heap_memory_range() {
   return single_range_;
 }
 
-#endif  // ndef TOIT_FREERTOS
+#endif  // ndef TOIT_EMBEDDED
 
 } // namespace toit

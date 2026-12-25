@@ -25,7 +25,7 @@
 
 #include "objects_inline.h"
 
-#if defined(TOIT_FREERTOS)
+#if defined(TOIT_EMBEDDED)
 #undef TOIT_CHECK_PROPAGATED_TYPES
 #endif
 
@@ -196,10 +196,15 @@ Method Program::find_method(Object* receiver, word offset) {
   if (propagated_types) {                             \
     propagated_types->check_return(bcp, *sp);         \
   }
+#define CHECK_PROPAGATED_TYPES_PRIMITIVE(module, index, arguments, value, is_failure) \
+  if (propagated_types) {                                                               \
+    propagated_types->check_primitive(module, index, arguments, value, is_failure);     \
+  }
 #else
 #define CHECK_PROPAGATED_TYPES_METHOD_ENTRY(target)
 #define CHECK_PROPAGATED_TYPES_TOP()
 #define CHECK_PROPAGATED_TYPES_RETURN()
+#define CHECK_PROPAGATED_TYPES_PRIMITIVE(module, index, arguments, value, is_failure)
 #endif
 
 #define CALL_METHOD_WITH_RETURN_ADDRESS(target, return_address)       \
@@ -225,7 +230,7 @@ inline word mul(word a, word b) { return a * b; }
 inline bool intrinsic_add(Object* a, Object* b, Smi** result) {
   return Interpreter::are_smis(a, b) &&
 #ifdef BUILD_32
-    !__builtin_sadd_overflow((word) a, (word) b, (word*) result);
+    !__builtin_add_overflow((word) a, (word) b, (word*) result);
 #elif BUILD_64
     !LP64(__builtin_sadd,_overflow)((word) a, (word) b, (word*) result);
 #endif
@@ -235,7 +240,7 @@ inline bool intrinsic_add(Object* a, Object* b, Smi** result) {
 inline bool intrinsic_sub(Object* a, Object* b, Smi** result) {
   return Interpreter::are_smis(a, b) &&
 #ifdef BUILD_32
-    !__builtin_ssub_overflow((word) a, (word) b, (word*) result);
+    !__builtin_sub_overflow((word) a, (word) b, (word*) result);
 #elif BUILD_64
     !LP64(__builtin_ssub,_overflow)((word) a, (word) b, (word*) result);
 #endif
@@ -245,7 +250,7 @@ inline bool intrinsic_sub(Object* a, Object* b, Smi** result) {
 inline bool intrinsic_mul(Object* a, Object* b, Smi** result) {
   return Interpreter::are_smis(a, b) &&
 #ifdef BUILD_32
-    !__builtin_smul_overflow((word) a, ((word) b) >> 1, (word*) result);
+    !__builtin_mul_overflow((word) a, ((word) b) >> 1, (word*) result);
 #elif BUILD_64
     !LP64(__builtin_smul,_overflow)((word) a, ((word) b) >> 1, (word*) result);
 #endif
@@ -255,7 +260,9 @@ inline bool intrinsic_shl(Object* a, Object* b, Smi** result) {
   if (!Interpreter::are_smis(a, b)) return false;
   word bits_to_shift = Smi::value(b);
   if (bits_to_shift < 0 || bits_to_shift >= WORD_BIT_SIZE) return false;
-  *result = (Smi*) (((word) a) << bits_to_shift);
+  // Shift unsigned: shifting a negative value, or into the sign bit, is
+  // undefined behavior for signed integers.
+  *result = (Smi*) (((uword) a) << bits_to_shift);
   // Only succeed if no bits are lost.
   return ((word) a) == (((word) *result) >> bits_to_shift);
 }
@@ -303,6 +310,7 @@ Interpreter::Result Interpreter::run() {
 #endif
   preemption_method_header_bcp_ = null;
   uword index__ = 0;
+  uword failure_length__ = 0;
   Object** sp;
   uint8* bcp;
 
@@ -471,9 +479,8 @@ Interpreter::Result Interpreter::run() {
   OPCODE_BEGIN(LOAD_GLOBAL_VAR_DYNAMIC);
     int global_index = Smi::value(POP());
     if (!(0 <= global_index && global_index < program->global_variables.length())) {
-      PUSH(Smi::from(program->absolute_bci_from_bcp(bcp)));
-      Method target = program->program_failure();
-      CALL_METHOD(target, LOAD_GLOBAL_VAR_DYNAMIC_LENGTH);
+      failure_length__ = LOAD_GLOBAL_VAR_DYNAMIC_LENGTH;
+      goto PROGRAM_FAILURE;
     }
     Object** global_variables = process_->object_heap()->global_variables();
     PUSH(global_variables[global_index]);
@@ -507,9 +514,8 @@ Interpreter::Result Interpreter::run() {
     Object* value = POP();
     int global_index = Smi::value(POP());
     if (!(0 <= global_index && global_index < program->global_variables.length())) {
-      PUSH(Smi::from(program->absolute_bci_from_bcp(bcp)));
-      Method target = program->program_failure();
-      CALL_METHOD(target, STORE_GLOBAL_VAR_DYNAMIC_LENGTH);
+      failure_length__ = STORE_GLOBAL_VAR_DYNAMIC_LENGTH;
+      goto PROGRAM_FAILURE;
     }
     Object** global_variables = process_->object_heap()->global_variables();
     global_variables[global_index] = value;
@@ -683,9 +689,8 @@ Interpreter::Result Interpreter::run() {
     Method target(program->bytecodes, Smi::value(method_id));
     unsigned call_arity = target.arity();
     if (call_arity != 0) {
-      PUSH(Smi::from(program->absolute_bci_from_bcp(bcp)));
-      target = program->program_failure();
-      CALL_METHOD(target, INVOKE_INITIALIZER_TAIL_LENGTH);
+      failure_length__ = INVOKE_INITIALIZER_TAIL_LENGTH;
+      goto PROGRAM_FAILURE;
     }
     // TODO(florian): share code with tail call and lambda invocation.
     // Find bcp.
@@ -778,6 +783,16 @@ Interpreter::Result Interpreter::run() {
       target = program->lookup_failure();
     }
     CALL_METHOD(target, INVOKE_EQ_LENGTH);
+  }
+
+  // Bytecodes that find the program invalid jump here, with
+  // failure_length__ set to their length, instead of each pushing the bci
+  // and calling the program failure themselves: the interpreter is in IRAM
+  // on the ESP32, which has little room left.
+  PROGRAM_FAILURE: {
+    PUSH(Smi::from(program->absolute_bci_from_bcp(bcp)));
+    Method target = program->program_failure();
+    CALL_METHOD(target, failure_length__);
   }
 
   OPCODE_BEGIN(IDENTICAL);
@@ -882,7 +897,10 @@ Interpreter::Result Interpreter::run() {
   OPCODE_BEGIN(opcode);                                                \
     Object* a0 = STACK_AT(1);                                          \
     Object* a1 = STACK_AT(0);                                          \
-    if (are_smis(a0, a1) && (a1 != Smi::zero())) {                     \
+    /* MIN_SMI / -1 is not a smi. Leave it to the slow path. */        \
+    bool min_by_minus_one =                                            \
+        a0 == Smi::from(Smi::MIN_SMI_VALUE) && a1 == Smi::from(-1);    \
+    if (are_smis(a0, a1) && a1 != Smi::zero() && !min_by_minus_one) {  \
       word i0 = Smi::value(a0);                                        \
       word i1 = Smi::value(a1);                                        \
       STACK_AT_PUT(1, Smi::from(i0 op i1));                            \
@@ -1054,6 +1072,14 @@ Interpreter::Result Interpreter::run() {
     if (is_array(argument)) {
       captured_size = Array::cast(argument)->length();
     }
+    // The captured arguments are an array of exactly the method's captured
+    // count, or one value that is not an array. The program can store
+    // anything in the lambda's fields, and a mismatch would make the code
+    // below drop the wrong number of stack slots.
+    if (captured_size != target.captured_count()) {
+      failure_length__ = INVOKE_LAMBDA_TAIL_LENGTH;
+      goto PROGRAM_FAILURE;
+    }
     int user_arity = target.arity() - captured_size;
     if (static_cast<int>(bci_offset) < user_arity) {
       PUSH(program->false_object());  // It's not a block.
@@ -1141,6 +1167,7 @@ Interpreter::Result Interpreter::run() {
         sp = sp_;
       }
 
+      CHECK_PROPAGATED_TYPES_PRIMITIVE(primitive_module, primitive_index, sp + parameter_offset + arity - 1, result, true);
       // GC might have taken place in object heap but local "method" is from program heap.
       PUSH(result);
       process_->object_heap()->leave_primitive();
@@ -1148,6 +1175,7 @@ Interpreter::Result Interpreter::run() {
       DISPATCH(PRIMITIVE_LENGTH);
 
     done:
+      CHECK_PROPAGATED_TYPES_PRIMITIVE(primitive_module, primitive_index, sp + parameter_offset + arity - 1, result, false);
       static_assert(FRAME_SIZE == 2, "Unexpected frame size");
       Object* frame_marker = POP();
       ASSERT(frame_marker == program->frame_marker());
@@ -1555,7 +1583,8 @@ Interpreter::Result Interpreter::run() {
       if (target.arity() > 2) {
         Object* value;
         bool result = fast_at(process_, backing, Smi::from(c + 1), false, &value);
-        ASSERT(result);
+        // Only fails if the backing was corrupted.
+        if (!result) value = program->null_object();
         PUSH(value);
       }
       // Call block, afterwards continue at the same bytecode.
@@ -1688,8 +1717,10 @@ Object** Interpreter::hash_find(Object** sp, Program* program, Interpreter::Hash
     // Call the rebuild block with old_size as argument.
     Smi* rebuild_block = Smi::cast(STACK_AT(parameter_offset + REBUILD));
     Method rebuild_target = Method(program->bytecodes, Smi::value(*from_block(rebuild_block)));
+    // Read the old size before pushing: the push shifts the stack offsets.
+    Object* old_size = STACK_AT(OLD_SIZE);
     PUSH(rebuild_block);
-    PUSH(STACK_AT(OLD_SIZE));
+    PUSH(old_size);
     *block_to_call = rebuild_target;
     *action_return = kCallBlockThenRestartBytecode;
     return sp;

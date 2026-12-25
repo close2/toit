@@ -1754,7 +1754,7 @@ void MethodResolver::visit_TryFinally(ast::TryFinally* node) {
       // Blank the exception value if we are not throwing.
       auto null_val = resolution::make<resolution::LiteralNullInfo>(range);
       auto exception_ref = resolution::make<resolution::ReferenceLocalInfo>(ir_handler_parameter, 0, range);
-      auto is_throw = resolution::make<resolution::ReferenceLocalInfo>(reason_local, 0, range);
+      auto is_throw = resolution::make<resolution::ReferenceLocalInfo>(reason_local, 0, reason_local->range());
       // Wrap the `is_throw` in an 'as any' to avoid type warnings
       //   ("always evaluates to true") later on.
       auto iff = resolution::make<resolution::IfInfo>(resolution::make<resolution::TypecheckInfo>(resolution::TypecheckInfo::AS_CHECK,
@@ -4314,6 +4314,9 @@ resolution::ExpressionView MethodResolver::_assign_identifier(const Assignment& 
       // If necessary, a typecheck will be inserted later.
       auto assignment = resolution::make<resolution::AssignmentGlobalInfo>(ir_getter_node->as_Global(), value, range);
       global_assignments_.push_back(assignment);
+      // The IR range is the operator ("=", "+=", ...). Record the left-hand side
+      // so that the LSP rename visitor can find the name's range.
+      (*ir_to_ast_map_)[assignment] = ast_left;
       return assignment;
     };
   } else if (ir_setter_node->is_Local()) {
@@ -4322,10 +4325,14 @@ resolution::ExpressionView MethodResolver::_assign_identifier(const Assignment& 
       return resolution::make<resolution::ReferenceLocalInfo>(ir_getter_node->as_Local(), block_depth, ast_left->selection_range());
     };
     create_set = [&](resolution::ExpressionView value) {
-      return _typed_assign_local(ir_getter_node->as_Local(),
-                                 block_depth,
-                                 value,
-                                 range);
+      auto assignment = _typed_assign_local(ir_getter_node->as_Local(),
+                                            block_depth,
+                                            value,
+                                            range);
+      // The IR range is the operator ("=", "+=", ...). Record the left-hand side
+      // so that the LSP rename visitor can find the name's range.
+      (*ir_to_ast_map_)[assignment] = ast_left;
+      return assignment;
     };
   } else {
     ASSERT(ir_setter_node->is_Method());

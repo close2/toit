@@ -28,6 +28,7 @@
 #include <freertos/task.h>
 #include <hal/efuse_hal.h>
 #include <malloc.h>
+#include <sdkconfig.h>
 #include <sys/time.h>
 #include <sys/queue.h>
 
@@ -60,6 +61,12 @@
   #include <esp32s3/rtc.h>
 #else
   #error "Unknown target"
+#endif
+
+#if defined(CONFIG_ESP32_ECO3_CACHE_LOCK_FIX) && !defined(CONFIG_ESP_INT_WDT)
+  // ESP-IDF's runtime check in freertos/app_startup.c uses assert(), which is
+  // compiled out when CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE=y.
+  #error "CONFIG_ESP32_ECO3_CACHE_LOCK_FIX requires CONFIG_ESP_INT_WDT"
 #endif
 
 #include "uuid.h"
@@ -217,6 +224,9 @@ class ConditionVariable {
 
   bool wait_us(int64 us) {
     if (us <= 0LL) return false;
+    // The esp_timer computes an absolute alarm time from the delay, which
+    // must not overflow.
+    if (us > OS::MAX_WAIT_US) us = OS::MAX_WAIT_US;
 
     if (!mutex_->is_locked()) {
       FATAL("wait on unlocked mutex");
@@ -469,6 +479,21 @@ Thread* Thread::current() {
   return result;
 }
 
+Thread* Thread::current_or_null() {
+  return current_thread_;
+}
+
+void Thread::set_current(Thread* thread) {
+  if (thread == null && prepared_condition_wait_timer_ == null) {
+    // A task the VM did not create leaves its ExternalThreadScope. Without a
+    // Thread it cannot have waited before the scope, so the timed-wait
+    // resources it has were allocated in the scope: release them, so that
+    // they are not lost when the task is deleted.
+    condition_wait_timer_.dispose();
+  }
+  current_thread_ = thread;
+}
+
 void OS::set_up() {
   Thread::ensure_system_thread();
   set_up_mutexes();
@@ -504,12 +529,27 @@ void OS::unlock(Mutex* mutex) { mutex->unlock(); }
 ConditionVariable* OS::allocate_condition_variable(Mutex* mutex) { return _new ConditionVariable(mutex); }
 void OS::wait(ConditionVariable* condition) { condition->wait(); }
 bool OS::wait_us(ConditionVariable* condition, int64 us) { return condition->wait_us(us); }
+bool OS::prepare_timed_wait() { return condition_wait_resources()->initialize(condition_wait_timeout); }
 void OS::signal(ConditionVariable* condition) { condition->signal(); }
 void OS::signal_all(ConditionVariable* condition) { condition->signal_all(); }
 void OS::dispose(ConditionVariable* condition) { delete condition; }
 
+#ifdef CONFIG_TOIT_SYSTEM_HEAP_RESERVE
+static const uword SYSTEM_HEAP_RESERVE = CONFIG_TOIT_SYSTEM_HEAP_RESERVE;
+#else
+static const uword SYSTEM_HEAP_RESERVE = 8 * KB;
+#endif
+
 void* OS::allocate_pages(uword size) {
   size = Utils::round_up(size, TOIT_PAGE_SIZE);
+  // Native code (WiFi, lwIP, Bluetooth) allocates internal memory on demand
+  // and its allocation failures don't make the Toit heap collect garbage.
+  // Refusing the page makes the caller collect garbage and retry, so the
+  // heap does not grow into the memory native code needs.
+  if (SYSTEM_HEAP_RESERVE != 0 && !use_spiram_for_heap()) {
+    uword free = heap_caps_get_free_size(toit_heap_caps_flags_for_heap());
+    if (free < size + SYSTEM_HEAP_RESERVE) return null;
+  }
   HeapTagScope scope(ITERATE_CUSTOM_TAGS + TOIT_HEAP_MALLOC_TAG);
   void* allocation = heap_caps_aligned_alloc(TOIT_PAGE_SIZE, size, toit_heap_caps_flags_for_heap());
   return allocation;
@@ -712,7 +752,7 @@ class HeapSummaryPage {
     memset(void_cast(counts_), 0, sizeof counts_);
     users_ = 0;
     largest_free_ = 0;
-    owning_process_ = null;
+    owning_pid_ = -1;
   }
 
   int register_user(uword tag, uword size) {
@@ -764,7 +804,7 @@ class HeapSummaryPage {
     return "unknown";
   }
 
-  void set_owning_process(Process* process) { owning_process_ = process; }
+  void set_owning_pid(int pid) { owning_pid_ = pid; }
 
  private:
   uword address_;
@@ -776,13 +816,13 @@ class HeapSummaryPage {
   uint16 counts_[NUMBER_OF_MALLOC_TAGS];
   uint16 largest_free_;
   uint16 largest_allocation_;
-  Process* owning_process_;
+  int owning_pid_;
 };
 
 class HeapSummaryCollector {
  public:
   HeapSummaryCollector(word max_pages, Process* current_process)
-      : current_process_(current_process)
+      : current_pid_(current_process == null ? -1 : current_process->id())
       , max_pages_(max_pages) {
     if (max_pages > 0) {
       pages_ = _new HeapSummaryPage[max_pages];
@@ -791,7 +831,7 @@ class HeapSummaryCollector {
     memset(void_cast(sizes_), 0, sizeof sizes_);
     memset(void_cast(counts_), 0, sizeof counts_);
     memset(void_cast(toit_memory_), 0, sizeof toit_memory_);
-    memset(void_cast(processes_), 0, sizeof processes_);
+    memset(void_cast(owners_used_), 0, sizeof owners_used_);
   }
 
   word allocation_requirement() {
@@ -829,26 +869,30 @@ class HeapSummaryCollector {
     counts_[type]++;
   }
 
+  // Attributes the Toit heap pages to their processes. The walk holds the
+  // scheduler lock. The report keeps copies of what it prints about the
+  // processes: a process may be deleted as soon as the lock is released.
   void identify_processes() {
     VM::current()->scheduler()->iterate_process_chunks(this, chunk_callback);
   }
 
-  static void chunk_callback(void* context, Process* process, uword address, uword size) {
-    reinterpret_cast<HeapSummaryCollector*>(context)->chunk_callback(process, address, size);
+  static void chunk_callback(void* context, const Scheduler::ProcessChunkOwner* owner, uword address, uword size) {
+    reinterpret_cast<HeapSummaryCollector*>(context)->chunk_callback(owner, address, size);
   }
 
-  void chunk_callback(Process* process, uword address, uword size) {
+  void chunk_callback(const Scheduler::ProcessChunkOwner* owner, uword address, uword size) {
     for (int i = 0; i < MAX_PROCESSES; i++) {
-      if (processes_[i] == null || processes_[i] == process) {
+      if (!owners_used_[i] || owners_[i].pid == owner->pid) {
         toit_memory_[i] += size;
-        processes_[i] = process;
+        owners_[i] = *owner;
+        owners_used_[i] = true;
         break;
       }
     }
     while (size >= TOIT_PAGE_SIZE) {
       for (int i = 0; i < max_pages_; i++) {
         if (pages_[i].matches(reinterpret_cast<void*>(address))) {
-          pages_[i].set_owning_process(process);
+          pages_[i].set_owning_pid(owner->pid);
         }
       }
       size -= TOIT_PAGE_SIZE;
@@ -887,11 +931,11 @@ class HeapSummaryCollector {
       }
       if (i == TOIT_HEAP_MALLOC_TAG) {
         for (int j = 0; j < MAX_PROCESSES; j++) {
-          if (processes_[j]) {
-            const uint8* uuid = processes_[j]->program()->id();
+          if (owners_used_[j]) {
+            const uint8* uuid = owners_[j].program_id;
             char uuid_buffer[37];
-            bool is_system = VM::current()->scheduler()->is_boot_process(processes_[j]);
-            bool is_current = current_process_ == processes_[j];
+            bool is_system = owners_[j].is_boot_process;
+            bool is_current = current_pid_ == owners_[j].pid;
             sprintf(uuid_buffer, "%08x-%04x-%04x-%04x-%04x%08x",
                 static_cast<int>(Utils::read_unaligned_uint32_be(uuid)),
                 static_cast<int>(Utils::read_unaligned_uint16_be(uuid + 4)),
@@ -903,7 +947,7 @@ class HeapSummaryCollector {
                 static_cast<int>(toit_memory_[j]),
                 static_cast<int>(toit_memory_[j] / TOIT_PAGE_SIZE),
                 is_system ? "system " : is_current ? "current" : "other  ",
-                processes_[j]->id(),
+                owners_[j].pid,
                 uuid_buffer);
           }
         }
@@ -948,8 +992,9 @@ class HeapSummaryCollector {
   uword sizes_[NUMBER_OF_MALLOC_TAGS];
   uword counts_[NUMBER_OF_MALLOC_TAGS];
   uword toit_memory_[MAX_PROCESSES];
-  Process* processes_[MAX_PROCESSES];
-  Process* current_process_;
+  Scheduler::ProcessChunkOwner owners_[MAX_PROCESSES];
+  bool owners_used_[MAX_PROCESSES];
+  const int current_pid_;
   const word max_pages_;
   word dropped_pages_ = 0;
   bool out_of_memory_ = false;

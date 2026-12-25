@@ -124,15 +124,24 @@ int LwipSocket::on_connected(err_t err) {
   return err;
 }
 
-void LwipSocket::on_read(pbuf* p, err_t err) {
+err_t LwipSocket::on_read(pbuf* p, err_t err) {
   if (err != ERR_OK) {
     socket_error(err);
-    return;
+    return ERR_OK;
   }
 
   if (p == null) {
     read_closed_ = true;
   } else {
+    // The data stays here until it is read or the socket is closed, which
+    // can be after the network interface that received it is gone.
+    pbuf* detached = lwip_detach_pbuf(p);
+    if (detached == null) {
+      // LwIP keeps the refused data and delivers it again later.
+      socket_error(ERR_MEM);
+      return ERR_MEM;
+    }
+    p = detached;
     pbuf* e = read_buffer_;
     if (e != null) {
       pbuf_cat(e, p);
@@ -142,6 +151,7 @@ void LwipSocket::on_read(pbuf* p, err_t err) {
   }
 
   send_state();
+  return ERR_OK;
 }
 
 void LwipSocket::on_wrote(word length) {
@@ -177,7 +187,15 @@ void LwipSocket::send_state() {
 
   if (read_buffer_ != null) state |= TCP_READ;
   if (!backlog_.is_empty()) state |= TCP_READ;
-  if (!send_closed_ && tpcb() != null && tcp_sndbuf(tpcb()) > 0) state |= TCP_WRITE;
+  // The tpcb of a listening socket is a 'struct tcp_pcb_listen', which is
+  // smaller than a 'struct tcp_pcb' and has no send buffer. Reading
+  // 'snd_buf' from it would read past the end of the listen pcb.
+  if (kind_ == kConnection &&
+      !send_closed_ &&
+      tpcb() != null &&
+      tcp_sndbuf(tpcb()) > 0) {
+    state |= TCP_WRITE;
+  }
   if (read_closed_) state |= TCP_READ;
   if (error_ != ERR_OK) state |= TCP_ERROR;
   if (needs_gc) state |= TCP_NEEDS_GC;
@@ -242,9 +260,6 @@ PRIMITIVE(listen) {
   ByteArray* resource_proxy = process->object_heap()->allocate_proxy();
   if (resource_proxy == null) FAIL(ALLOCATION_FAILED);
 
-  LwipSocket* socket = _new LwipSocket(resource_group, LwipSocket::kListening);
-  if (socket == null) FAIL(MALLOC_FAILED);
-
   ip_addr_t bind_address;
   if (address->is_empty() || address->slow_equals("0.0.0.0")) {
     bind_address = *IP_ADDR_ANY;
@@ -254,6 +269,9 @@ PRIMITIVE(listen) {
     // We currently only implement binding to localhost or IN_ADDR_ANY.
     FAIL(UNIMPLEMENTED);
   }
+
+  LwipSocket* socket = _new LwipSocket(resource_group, LwipSocket::kListening);
+  if (socket == null) FAIL(MALLOC_FAILED);
 
   CAPTURE6(
       SocketResourceGroup*, resource_group,

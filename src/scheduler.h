@@ -22,6 +22,7 @@
 #include "process.h"
 #include "process_group.h"
 #include "top.h"
+#include "uuid.h"
 
 namespace toit {
 
@@ -66,7 +67,7 @@ class Scheduler {
   Scheduler();
   ~Scheduler();
 
-#ifdef TOIT_FREERTOS
+#ifdef TOIT_EMBEDDED
   // Run the boot program and wait for all processes to run to completion.
   ExitState run_boot_program(Program* program, int group_id);
 #else
@@ -129,6 +130,28 @@ class Scheduler {
   // processes in the system.
   void gc(Process* process, bool malloc_failed, bool try_hard);
 
+  // For a thread that is not a scheduler thread and that wants memory: the
+  // NimBLE host's callbacks, the mbedTLS allocation hook on the TLS thread.
+  // Performs gc(null, true, true) (every idle or preempted process, trying
+  // hard), but on a scheduler thread: the caller posts a request, wakes or
+  // preempts the scheduler threads, and waits until a scheduler thread has
+  // run a collection that started after the request (or, if a collection
+  // of every process is under way when it asks, until that one finished:
+  // gc() does nothing then). So the collection needs a scheduler thread's
+  // stack, not the caller's. The wait is bounded: if no scheduler thread
+  // takes the request within GC_HAND_OFF_TAKE_US (all of them busy in
+  // primitives, for example one waiting for a lock that the caller holds),
+  // or the collection hasn't finished within GC_HAND_OFF_TOTAL_US, returns
+  // false without a collection for this caller; the caller's allocation
+  // then fails. On a scheduler thread, collects in place as gc() does and
+  // returns true. When no scheduler thread is running (before the first
+  // starts, or during shutdown), returns false without collecting on the
+  // calling thread's stack. The caller must not hold the scheduler lock or
+  // a lock of a higher level.
+  bool gc_on_scheduler_thread();
+  static const int64 GC_HAND_OFF_TAKE_US = 1000000;
+  static const int64 GC_HAND_OFF_TOTAL_US = 3000000;
+
   // Profiler support.
   void activate_profiler(Process* process) { notify_profiler(1); }
   void deactivate_profiler(Process* process) { notify_profiler(-1); }
@@ -151,7 +174,19 @@ class Scheduler {
   // Returns the id of the boot process, or INVALID_PROCESS_ID if there is none.
   int boot_process_id();
 
-  void iterate_process_chunks(void* context, process_chunk_callback_t callback);
+  // The owner of the heap chunks that [iterate_process_chunks] reports,
+  // copied under the scheduler lock. A process can be deleted as soon as the
+  // lock is released, so a walk must not keep pointers to the process.
+  struct ProcessChunkOwner {
+    int pid;
+    bool is_boot_process;
+    uint8 program_id[UUID_SIZE];
+  };
+  typedef void ProcessChunkCallback(void* context, const ProcessChunkOwner* owner, uword address, uword size);
+
+  // Calls [callback] for every heap chunk of every process, with the
+  // scheduler lock held.
+  void iterate_process_chunks(void* context, ProcessChunkCallback* callback);
 
  private:
   // Introduce a new process to the scheduler. The scheduler will not terminate until
@@ -179,6 +214,10 @@ class Scheduler {
   // waiting transition to the new state.
   void wait_for_any_gc_to_complete(Locker& locker, Process* process, Process::State new_state);
 
+  // Runs the collection that gc_on_scheduler_thread requested, on the
+  // calling scheduler thread (between two processes).
+  void serve_gc_request(Locker& locker);
+
   SchedulerThread* start_thread(Locker& locker);
 
   void process_ready(Process* process);
@@ -198,7 +237,7 @@ class Scheduler {
   SystemMessage* new_process_message(SystemMessage::Type type, int gid);
 
   static const int TICK_PERIOD_US = 100 * 1000;          // 100 ms.
-#ifdef TOIT_FREERTOS
+#ifdef TOIT_EMBEDDED
   static const int TICK_PERIOD_PROFILING_US = 10 * 100;  // 10 ms.
 #else
   static const int TICK_PERIOD_PROFILING_US = 500;       // 0.5 ms.
@@ -217,7 +256,8 @@ class Scheduler {
   ConditionVariable* has_threads_;
   ExitState exit_state_;
 
-  // Condition variable used for both gc_cross_processes_ and gc_waiting_for_preemption_.
+  // Condition variable used for gc_cross_processes_, gc_waiting_for_preemption_
+  // and the collections requested by gc_on_scheduler_thread.
   ConditionVariable* gc_condition_;
 
   // Are we currently doing a cross-process GC?
@@ -225,6 +265,17 @@ class Scheduler {
 
   // Number of OS threads that we're waiting for to be preempted for GC.
   int gc_waiting_for_preemption_;
+
+  // A collection requested by gc_on_scheduler_thread that no scheduler
+  // thread has started yet.
+  bool gc_request_pending_ = false;
+  // A scheduler thread is running a requested collection.
+  bool gc_request_serving_ = false;
+  // Threads waiting in gc_on_scheduler_thread.
+  int gc_request_waiters_ = 0;
+  // Requested collections started / finished (wrapping counters).
+  uint32 gc_requests_started_ = 0;
+  uint32 gc_requests_finished_ = 0;
 
   int num_processes_;
   int next_group_id_;
@@ -256,6 +307,9 @@ class Scheduler {
 
   // Keep track of the boot process if it still alive.
   Process* boot_process_;
+  // Set while the terminated boot process is being deleted, until its
+  // termination message is sent. Its exit value decides the exit state.
+  bool boot_process_exiting_ = false;
 
   // The scheduler keeps track of all live process groups. The linked
   // list is only manipulated while holding the scheduler mutex.

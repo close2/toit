@@ -61,6 +61,7 @@ namespace toit {
   fn(PcntUnitResource)                  \
   fn(PcntChannelResource)               \
   fn(PwmResource)                       \
+  fn(OneWireResource)                   \
   fn(TouchResource)                     \
   fn(RmtResource)                       \
   fn(RmtSyncManagerResource)            \
@@ -87,6 +88,7 @@ namespace toit {
   fn(BleCentralManagerResource)         \
   fn(BlePeripheralManagerResource)      \
   fn(BleRemoteDeviceResource)           \
+  fn(BleGattAttributeResource)          \
   fn(BleServiceResource)                \
 
 #define BLE_READ_WRITE_CLASSES_DO(fn)   \
@@ -95,6 +97,7 @@ namespace toit {
 
 #define RESOURCE_GROUP_CLASSES_DO(fn)   \
   fn(SimpleResourceGroup)               \
+  fn(AdcResourceGroup)                  \
   fn(DacResourceGroup)                  \
   fn(GpioResourceGroup)                 \
   fn(I2cResourceGroup)                  \
@@ -125,6 +128,7 @@ namespace toit {
   fn(X509ResourceGroup)                 \
   fn(PcntUnitResourceGroup)             \
   fn(PwmResourceGroup)                  \
+  fn(OneWireResourceGroup)              \
   fn(TouchResourceGroup)                \
   fn(EspNowResourceGroup)               \
   fn(CellularResourceGroup)             \

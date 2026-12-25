@@ -26,6 +26,10 @@
 namespace toit {
 
 bool Object::byte_content(Program* program, const uint8** content, word* length, BlobKind strings_only) const {
+  return byte_content(program, content, length, strings_only, 0);
+}
+
+bool Object::byte_content(Program* program, const uint8** content, word* length, BlobKind strings_only, int depth) const {
   if (is_string(this)) {
     String::Bytes bytes(String::cast(this));
     *length = bytes.length();
@@ -43,11 +47,12 @@ bool Object::byte_content(Program* program, const uint8** content, word* length,
     return true;
   }
   if (is_instance(this)) {
+    if (depth >= MAX_BYTE_CONTENT_DEPTH) return false;
     auto instance = Instance::cast(this);
     auto class_id = instance->class_id();
     if (strings_only == STRINGS_OR_BYTE_ARRAYS && class_id == program->byte_array_cow_class_id()) {
       auto backing = instance->at(Instance::BYTE_ARRAY_COW_BACKING_INDEX);
-      return backing->byte_content(program, content, length, strings_only);
+      return backing->byte_content(program, content, length, strings_only, depth + 1);
     } else if ((strings_only == STRINGS_OR_BYTE_ARRAYS && class_id == program->byte_array_slice_class_id())
           || class_id == program->string_slice_class_id()
           || class_id == program->string_byte_slice_class_id()) {
@@ -64,7 +69,7 @@ bool Object::byte_content(Program* program, const uint8** content, word* length,
       if (!is_smi(to)) return false;
       word from_value = Smi::value(from);
       word to_value = Smi::value(to);
-      bool inner_success = HeapObject::cast(wrapped)->byte_content(program, content, length, strings_only);
+      bool inner_success = wrapped->byte_content(program, content, length, strings_only, depth + 1);
       if (!inner_success) return false;
       if (0 <= from_value && from_value <= to_value && to_value <= *length) {
         *content += from_value;
@@ -427,7 +432,7 @@ void PromotedTrack::zap() {
   }
 }
 
-#ifndef TOIT_FREERTOS
+#ifndef TOIT_EMBEDDED
 
 void Array::write_content(SnapshotWriter* st) {
   word len = length();
@@ -472,9 +477,13 @@ void Double::write_content(SnapshotWriter* st) {
   st->write_double(value());
 }
 
-void Instance::read_content(SnapshotReader* st) {
+void Instance::read_content(SnapshotReader* st, word expected_fields) {
   word len = st->read_cardinal();
-  for (word index = 0; index < len; index++) {
+  if (len != expected_fields) {
+    st->fail("instance field count does not match its size");
+    return;
+  }
+  for (word index = 0; index < len && !st->failed(); index++) {
     // Only used to read snapshots onto the program heap, which has no write barrier.
     at_put_no_write_barrier(index, st->read_object());
   }
@@ -484,7 +493,13 @@ void String::read_content(SnapshotReader* st, word len) {
   if (len > String::SNAPSHOT_INTERNAL_SIZE_CUTOFF) {
     _set_external_length(len);
     auto external_bytes = st->read_external_list_uint8();
-    ASSERT(external_bytes.length() == len + 1);  // TODO(florian): we shouldn't have a '\0'.
+    // TODO(florian): we shouldn't have a '\0'.
+    if (external_bytes.length() != len + 1 || external_bytes.data()[len] != '\0') {
+      st->fail("invalid external string");
+      _set_external_length(0);
+      _set_external_address(null);
+      return;
+    }
     _set_external_address(external_bytes.data());
     _assign_hash_code();
   } else {
@@ -504,14 +519,22 @@ void Double::read_content(SnapshotReader* st) {
 void Array::read_content(SnapshotReader* st, word len) {
   _set_length(len);
   // Only used to read snapshots onto the program heap, which has no write barrier.
-  for (word index = 0; index < len; index++) at_put_no_write_barrier(index, st->read_object());
+  for (word index = 0; index < len; index++) {
+    at_put_no_write_barrier(index, st->failed() ? Smi::zero() : st->read_object());
+  }
 }
 
 void ByteArray::read_content(SnapshotReader* st, word len) {
   if (len > SNAPSHOT_INTERNAL_SIZE_CUTOFF) {
     _set_external_length(len);
     auto external_bytes = st->read_external_list_uint8();
-    ASSERT(external_bytes.length() == len);
+    if (external_bytes.length() != len) {
+      st->fail("invalid external byte array");
+      _set_external_length(0);
+      _set_external_tag(RawByteTag);
+      _set_external_address(null);
+      return;
+    }
     _set_external_tag(RawByteTag);
     _set_external_address(external_bytes.data());
   } else {
@@ -523,7 +546,7 @@ void ByteArray::read_content(SnapshotReader* st, word len) {
   }
 }
 
-#endif  // TOIT_FREERTOS
+#endif  // TOIT_EMBEDDED
 
 word ByteArray::max_internal_size() {
   return Utils::max(max_internal_size_in_process(), max_internal_size_in_program());
