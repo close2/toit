@@ -21,6 +21,7 @@ EXPECTED ::= [
   "  since 14:15",
   "  tries 15:4",
   "Door.slim 22:10",
+  "  after 24:6",
   "  open 23:6 by",
   "Door.wide 18:18",
   "  local 20:6",

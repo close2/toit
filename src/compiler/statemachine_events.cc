@@ -53,6 +53,10 @@ namespace compiler {
 // only costs a call of an empty method when the state changes. In the same way, only
 // states with `run`, and their machines, override the methods that start the tasks.
 //
+// A state with `after` starts its timer at the end of `__enter_`, and stops it at the
+// start of `__leave_`. The machine does this in variants of the two methods above. If
+// the state doesn't have `enter` or `leave`, then the method only handles the timer.
+//
 // The objects of the states are never visible to the program. Their members get selectors
 // that nothing else uses. Otherwise, a state with an event `open` would keep all methods
 // with this name in the program, and the tree-shaker could never remove the variant for
@@ -113,7 +117,7 @@ class CallVisitor : public TraversingVisitor {
   /// The selector of a member that states have.
   Symbol state_member(Symbol name) {
     // The runtime uses these fields.
-    if (name == Symbols::machine__ || name == Symbols::parent__ || name == Symbols::run_task__) return name;
+    if (is_internal_state_field(name)) return name;
     return find_or_create(state_members_, name);
   }
 
@@ -175,11 +179,31 @@ Expression* forward(MethodInstance* target, List<Parameter*> parameters) {
   return zone_new<CallStatic>(zone_new<ReferenceMethod>(target, range), shape, arguments, range);
 }
 
+bool has_method(Class* klass, Symbol name) {
+  for (auto method : klass->methods()) {
+    if (method->name() == name) return true;
+  }
+  return false;
+}
+
 MethodInstance* find_method(Class* klass, Symbol name) {
   for (auto method : klass->methods()) {
     if (method->name() == name) return method;
   }
   UNREACHABLE();
+}
+
+/// Whether the runtime calls the method. Its name must not change then.
+bool is_hook(MethodInstance* method) {
+  switch (method->statemachine_kind()) {
+    case StateMachineKind::HOOK:
+    case StateMachineKind::HOOK_RUN:
+    case StateMachineKind::HOOK_AFTER:
+    case StateMachineKind::HOOK_AFTER_TIME:
+      return true;
+    default:
+      return false;
+  }
 }
 
 /// Creates an override of the runtime's method [name] that calls its method [target_name].
@@ -235,9 +259,7 @@ void add_statemachine_events(Program* program) {
     bool is_state = is_state_class(klass);
     for (auto method : klass->methods()) {
       auto variant_name = calls.existing_variant(method->name());
-      bool is_hook = method->statemachine_kind() == StateMachineKind::HOOK ||
-          method->statemachine_kind() == StateMachineKind::HOOK_RUN;
-      if (is_state && !is_hook) {
+      if (is_state && !is_hook(method)) {
         method->replace_name(calls.state_member(method->name()));
       }
       if (!method->has_body()) continue;
@@ -248,7 +270,18 @@ void add_statemachine_events(Program* program) {
         case StateMachineKind::GENERATED:
         case StateMachineKind::EVENT_DEFAULT:
         case StateMachineKind::EVENT_OVERRIDE:
+        case StateMachineKind::HOOK_AFTER_TIME:
           break;
+
+        case StateMachineKind::HOOK_AFTER: {
+          // The runtime calls the code in an event. What is left is the timer.
+          for (auto name : { Symbols::enter__, Symbols::leave__ }) {
+            if (has_method(klass, name)) continue;
+            bool is_enter = name == Symbols::enter__;
+            new_methods.add(create_override(klass, name, is_enter ? Symbols::enter_timer__ : Symbols::leave_timer__));
+          }
+          break;
+        }
 
         case StateMachineKind::HOOK_RUN: {
           new_methods.add(create_override(klass, Symbols::start_run__, Symbols::start_existing_run__));
@@ -309,9 +342,14 @@ void add_statemachine_events(Program* program) {
           bool is_enter = method->name() == Symbols::enter__;
           ASSERT(is_enter || method->name() == Symbols::leave__);
           auto machine_field = machine_field_of(klass);
+          bool has_timer = has_method(klass, Symbols::after__);
           wrap_body_in_block(method, [&](Code* code) {
-            auto self = zone_new<ReferenceLocal>(method->parameters()[0], 0, range);
-            auto machine = zone_new<FieldLoad>(self, machine_field, range);
+            auto self = [&]() { return zone_new<ReferenceLocal>(method->parameters()[0], 0, range); };
+            auto machine = zone_new<FieldLoad>(self(), machine_field, range);
+            if (has_timer) {
+              auto name = is_enter ? Symbols::enter_hook_with_timer__ : Symbols::leave_hook_with_timer__;
+              return call_with_block(machine, name, self(), code);
+            }
             return call_with_block(machine, is_enter ? Symbols::enter_hook__ : Symbols::leave_hook__, null, code);
           });
           break;

@@ -62,6 +62,14 @@ namespace compiler {
 // A state with outer states has a `__parent_`. The events that are implemented by
 // one of its outer states are forwarded to it.
 //
+// `after --ms=500: become closed` in a state becomes the code, the time in microseconds,
+// and the fields that the timers of the runtime need:
+//
+//       __after_ -> none: become closed
+//       __after-us_ -> int: return 500 * 1000
+//       __timer-deadline_ := 0
+//       __timer-index_ := -1
+//
 // The rest needs scopes and is done by the resolver:
 // - In the states, `this` is the machine. Names are first searched in the state, then
 //   in the outer states, and then in the machine.
@@ -152,7 +160,19 @@ Identifier* identifier(Symbol name, Source::Range range) {
 }
 
 bool is_hook(Symbol name) {
-  return name == Symbols::enter || name == Symbols::leave || name == Symbols::run;
+  return name == Symbols::enter || name == Symbols::leave || name == Symbols::run || name == Symbols::after;
+}
+
+/// How many microseconds a unit of the time of `after` has. Null, if it isn't a unit.
+const char* microseconds_of_unit(Symbol name) {
+  if (!name.is_valid()) return null;
+  static const char* const units[][2] = {
+    {"h", "3600000000"}, {"m", "60000000"}, {"s", "1000000"}, {"ms", "1000"}, {"us", "1"},
+  };
+  for (auto& unit : units) {
+    if (strcmp(name.c_str(), unit[0]) == 0) return unit[1];
+  }
+  return null;
 }
 
 bool is_none(Expression* type) {
@@ -210,6 +230,8 @@ class Translator {
   void collect_members(State* state);
   void collect_field(State* state, Field* field);
   void collect_method(State* state, Method* method);
+  bool check_after_time(Method* method);
+  Expression* create_after_time(Method* method);
   void check_abstract(State* state);
   void check_entered();
 
@@ -470,6 +492,55 @@ void Translator::collect_field(State* state, Field* field) {
   }
 }
 
+/// Checks the time of an `after`, which is written as in a call of `sleep`:
+///
+///     after --ms=500: become off
+///
+/// For the parser, these are named parameters with default values.
+bool Translator::check_after_time(Method* method) {
+  if (method->parameters().is_empty()) {
+    report_error(method, "'after' needs a time, as in 'after --ms=500:'");
+    return false;
+  }
+  Set<Symbol> units;
+  for (auto parameter : method->parameters()) {
+    auto name = parameter->name()->data();
+    bool is_time = parameter->is_named() &&
+        !parameter->is_block() &&
+        !parameter->is_field_storing() &&
+        parameter->type() == null &&
+        parameter->default_value() != null &&
+        microseconds_of_unit(name) != null;
+    if (!is_time) {
+      report_error(parameter,
+                   "The time of 'after' must be '--h', '--m', '--s', '--ms' or '--us' with a value, as in 'after --ms=500:'");
+      return false;
+    }
+    if (units.contains(name)) {
+      report_error(parameter, "'after' already has '--%s'", name.c_str());
+      return false;
+    }
+    units.insert(name);
+  }
+  return true;
+}
+
+/// The time of an `after` in microseconds.
+Expression* Translator::create_after_time(Method* method) {
+  Expression* result = null;
+  for (auto parameter : method->parameters()) {
+    auto range = parameter->selection_range();
+    auto value = parameter->default_value();
+    auto factor = microseconds_of_unit(parameter->name()->data());
+    if (strcmp(factor, "1") != 0) {
+      auto literal = with_range(zone_new<LiteralInteger>(Symbol::synthetic(factor)), range);
+      value = with_range(zone_new<Binary>(Token::MUL, value, literal), range);
+    }
+    result = result == null ? value : with_range(zone_new<Binary>(Token::ADD, result, value), range);
+  }
+  return result;
+}
+
 void Translator::collect_method(State* state, Method* method) {
   auto name = method->safe_name()->data();
   if (!name.is_valid()) return;
@@ -481,8 +552,11 @@ void Translator::collect_method(State* state, Method* method) {
     report_error(method, "Abstract members can't have bodies");
   }
   if (is_hook(name)) {
-    if (method->is_setter() || !method->parameters().is_empty()) {
+    bool is_after = name == Symbols::after;
+    if (method->is_setter() || (!is_after && !method->parameters().is_empty())) {
       report_error(method, "'%s' can't have parameters", name.c_str());
+    } else if (is_after && !check_after_time(method)) {
+      // Already reported.
     } else if (method->is_abstract()) {
       report_error(method, "'%s' can't be abstract", name.c_str());
     } else {
@@ -1077,6 +1151,34 @@ Class* Translator::create_state(State* state) {
                              hook_range);
       task->set_outline_range(hook_range);
       members.add(task);
+    } else if (name == Symbols::after) {
+      add_method(hook, Symbols::after__, identifier(Symbols::none, hook_range), List<Parameter*>(),
+                 StateMachineKind::HOOK_AFTER);
+      auto time = with_range(zone_new<Return>(create_after_time(hook)), hook_range);
+      members.add(create_method(Symbols::after_us__, hook_range, identifier(Symbols::int_, hook_range), false,
+                                List<Parameter*>(),
+                                ListBuilder<Expression*>::build(time),
+                                StateMachineKind::HOOK_AFTER_TIME));
+      // The state is an entry of the heap of timers. See `__StateTimers__`.
+      auto inactive = with_range(zone_new<LiteralInteger>(Symbol::synthetic("1")), hook_range);
+      inactive->set_is_negated(true);
+      Expression* initial_values[] = {
+        with_range(zone_new<LiteralInteger>(Symbol::synthetic("0")), hook_range),
+        inactive,
+      };
+      Symbol names[] = { Symbols::timer_deadline__, Symbols::timer_index__ };
+      for (int i = 0; i < 2; i++) {
+        auto timer_field = with_range(zone_new<Field>(identifier(names[i], hook_range),
+                                                 static_cast<Expression*>(null),
+                                                 initial_values[i],
+                                                 false,  // Not static.
+                                                 false,  // Not abstract.
+                                                 false,  // Not final.
+                                                 Source::Range::invalid()),
+                                      hook_range);
+        timer_field->set_outline_range(hook_range);
+        members.add(timer_field);
+      }
     } else {
       add_method(hook, name == Symbols::enter ? Symbols::enter__ : Symbols::leave__,
                  identifier(Symbols::none, hook_range), List<Parameter*>(),
@@ -1170,12 +1272,22 @@ bool is_internal_state_class(ir::Class* klass) {
   return is_state_class(klass) && strstr(klass->name().c_str(), INTERNAL_CLASS_NAME) != null;
 }
 
+bool is_internal_state_field(Symbol name) {
+  return name == Symbols::machine__ ||
+      name == Symbols::parent__ ||
+      name == Symbols::run_task__ ||
+      name == Symbols::timer_deadline__ ||
+      name == Symbols::timer_index__;
+}
+
 bool is_internal_state_member(ir::Class* holder, ir::Node* member) {
   if (!is_state_class(holder)) return false;
   if (member->is_FieldStub()) member = member->as_FieldStub()->field();
-  if (member->is_Method()) return member->as_Method()->statemachine_kind() == StateMachineKind::GENERATED;
-  auto name = member->as_Field()->name();
-  return name == Symbols::machine__ || name == Symbols::parent__ || name == Symbols::run_task__;
+  if (member->is_Method()) {
+    auto kind = member->as_Method()->statemachine_kind();
+    return kind == StateMachineKind::GENERATED || kind == StateMachineKind::HOOK_AFTER_TIME;
+  }
+  return is_internal_state_field(member->as_Field()->name());
 }
 
 Symbol state_method_source_name(ir::Method* method) {
@@ -1184,6 +1296,9 @@ Symbol state_method_source_name(ir::Method* method) {
       return method->name() == Symbols::enter__ ? Symbols::enter : Symbols::leave;
     case StateMachineKind::HOOK_RUN:
       return Symbols::run;
+    case StateMachineKind::HOOK_AFTER:
+    case StateMachineKind::HOOK_AFTER_TIME:
+      return Symbols::after;
     default:
       return method->name();
   }
