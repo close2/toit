@@ -412,16 +412,20 @@ resolution::Type MethodResolver::resolve_type(ast::Expression* type, bool is_ret
 
   if (type_declaration.is_class()) return resolution::Type(type_declaration.klass());
 
+  bool is_copy = (type->is_Dot() ? type->as_Dot()->name() : type->as_Identifier())->is_copy();
   if (type_declaration.is_empty()) {
     if (type_name == Symbols::String) {
-      diagnostics()->report_warning(type->selection_range(),
-                                    "Use of 'String' as type is deprecated. Use 'string' instead");
+      if (!is_copy) {
+        diagnostics()->report_warning(type->selection_range(),
+                                      "Use of 'String' as type is deprecated. Use 'string' instead");
+      }
       // The `String` resolves to its `string` version unless it has been shadowed.
       auto core_scope = core_module_->scope();
       auto lookup_entry = core_scope->lookup(Symbols::string).entry;
       if (!lookup_entry.is_class()) { FATAL("Couldn't find 'string' type"); }
       return resolution::Type(lookup_entry.klass());
     }
+    if (is_copy) return resolution::Type::any();
 
     if (!type_name.is_valid()) {
       // No need to report an error, since we already did that.
@@ -439,6 +443,8 @@ resolution::Type MethodResolver::resolve_type(ast::Expression* type, bool is_ret
         report_error(type, "Unresolved type: '%s'", type_name.c_str());
       }
     }
+  } else if (is_copy) {
+    return resolution::Type::any();
   } else if (type_declaration.kind() == ResolutionEntry::AMBIGUOUS) {
     diagnostics()->start_group();
     report_error(type, "Ambiguous resolution of type: '%s'", type_name.c_str());
@@ -2430,8 +2436,10 @@ resolution::NodeView MethodResolver::_resolve_call_target(ast::Node* target_node
 
         case CONSTRUCTOR_STATIC:
           if (in_state_) {
-            // The machine and the outer states can be used.
-            if (method_node->holder() != holder_) break;
+            // The machine and the outer states can be used. However, it's not yet clear which
+            //   state implements a method that inner states override.
+            if (method_node->holder() != holder_ &&
+                method_node->statemachine_kind() != StateMachineKind::STATE_DISPATCHED) break;
             report_error(target_node, "Can't access '%s' before the state is entered", name.c_str());
             return resolution::make<resolution::ErrorInfo>(range);
           }
@@ -2538,6 +2546,18 @@ bool MethodResolver::_is_in_event() {
   UNREACHABLE();
 }
 
+bool MethodResolver::_runs_before_initial_state() {
+  if (!method_->is_constructor()) return false;
+  // This might be a state that is created when the machine starts.
+  auto info = state_info_;
+  while (info != info->machine) {
+    auto outer = info->outer == null ? info->machine : info->outer;
+    if (outer->initial != info) return false;
+    info = outer;
+  }
+  return true;
+}
+
 resolution::ExpressionView MethodResolver::_machine_ref(Source::Range range) {
   if (!in_state_) return _this_ref(range);
   if (method_->is_constructor()) {
@@ -2608,6 +2628,11 @@ resolution::DotView MethodResolver::_member_dot(resolution::MethodView member, S
         bool is_event = member->statemachine_kind() == StateMachineKind::EVENT ||
             member->statemachine_kind() == StateMachineKind::EVENT_DISPATCH;
         if (in_event && is_event) mode = resolution::DotInfo::IN_EVENT;
+        if (member->statemachine_kind() == StateMachineKind::EVENT_DISPATCH &&
+            current_lambda_ == null &&
+            _runs_before_initial_state()) {
+          report_error(range, "Can't call '%s' before the statemachine is in its initial state", name.c_str());
+        }
       }
       break;
     }
@@ -3033,8 +3058,21 @@ void MethodResolver::_visit_potential_call_dot(ast::Dot* ast_dot,
     }
   }
 
-  auto receiver = resolve_expression(ast_dot->receiver(), null);
   auto selector = ast_dot->name()->data();
+  if (in_state_ &&
+      is_literal_this(ast_receiver) &&
+      (selector == Symbols::await || selector == Symbols::try_await) &&
+      !ast_dot->name()->is_LspSelection()) {
+    // Same as without `this`.
+    auto runtime_class = state_classes_->at(state_info_->machine->klass)->super();
+    for (auto method : runtime_class->methods()) {
+      if (method->name() != selector) continue;
+      push(_call_member(method, call_builder, ast_dot->name()->selection_range()));
+      return;
+    }
+  }
+
+  auto receiver = resolve_expression(ast_dot->receiver(), null);
 
   if (ast_dot->name()->is_LspSelection()) {
     _handle_lsp_call_dot(ast_dot, receiver);
@@ -3625,6 +3663,11 @@ resolution::ExpressionView MethodResolver::_create_state(ast::StateInfo* target,
       return null;
     }
     innermost = innermost->initial;
+    if (innermost->has_parameters) {
+      // Already reported.
+      ASSERT(diagnostics()->encountered_error());
+      return null;
+    }
     ResolutionCallBuilder inner_builder(range);
     result = create(innermost, result, inner_builder);
   }
@@ -3664,7 +3707,12 @@ void MethodResolver::visit_Become(ast::Become* node) {
   // Evaluate the arguments first, so that they aren't mixed up with the initialization of
   //   the state.
   ListBuilder<resolution::ExpressionView> expressions;
-  std::vector<std::pair<Symbol, resolution::LocalView>> arguments;
+  struct Argument {
+    Symbol name;
+    resolution::LocalView temporary;    // Null for `null`.
+    resolution::ExpressionView value;
+  };
+  std::vector<Argument> arguments;
   for (auto argument : node->arguments()) {
     auto name = Symbol::invalid();
     resolution::ExpressionView value;
@@ -3679,12 +3727,17 @@ void MethodResolver::visit_Become(ast::Become* node) {
     } else {
       value = resolve_expression(argument, "Can't pass a block to a state");
     }
+    if (value->is_LiteralNull()) {
+      // Use it directly, so that the type checker can report it.
+      arguments.push_back({ name, null, value });
+      continue;
+    }
     auto temporary = resolution::make<resolution::LocalInfo>(Symbol::synthetic("<argument>"),
                                     true,  // Final.
                                     false, // Not a block.
-                                    Source::Range::invalid());
+                                    argument->selection_range());
     expressions.add(resolution::make<resolution::AssignmentDefineInfo>(temporary, value, argument->selection_range()));
-    arguments.push_back(std::make_pair(name, temporary));
+    arguments.push_back({ name, temporary, value });
   }
   auto fail = [&]() { push(resolution::make<resolution::ErrorInfo>(range, expressions.build())); };
 
@@ -3744,8 +3797,11 @@ void MethodResolver::visit_Become(ast::Become* node) {
   auto create_state = [&](int depth) {
     ResolutionCallBuilder builder(range);
     for (auto& argument : arguments) {
-      builder.add_argument(resolution::make<resolution::ReferenceLocalInfo>(argument.second, depth, argument.second->range()),
-                           argument.first);
+      auto local = argument.temporary;
+      auto value = local == null
+          ? argument.value
+          : resolution::make<resolution::ReferenceLocalInfo>(local, depth, local->range());
+      builder.add_argument(value, argument.name);
     }
     return _create_state(target, builder, node->state(), range, node);
   };
@@ -4706,8 +4762,9 @@ resolution::ExpressionView MethodResolver::_assign_identifier(const Assignment& 
 
       case CONSTRUCTOR_STATIC:
         if (in_state_) {
-          // The machine and the outer states can be used.
-          if (ir_setter_node->as_Method()->holder() != holder_) break;
+          // Same as for calls.
+          if (ir_setter_node->as_Method()->holder() != holder_ &&
+              ir_setter_node->as_Method()->statemachine_kind() != StateMachineKind::STATE_DISPATCHED) break;
           report_error(ast_left,
                        "Can't access '%s' before the state is entered",
                        ir_setter_node->as_Method()->name().c_str());

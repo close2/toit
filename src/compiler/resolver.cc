@@ -1691,6 +1691,12 @@ class HasExplicitReturnVisitor : public ast::TraversingVisitor {
    bool result_ = false;
 };
 
+bool has_explicit_return(ast::Method* method) {
+  HasExplicitReturnVisitor visitor;
+  visitor.visit(method);
+  return visitor.result();
+}
+
 void Resolver::check_method(ast::Method* method, resolution::ClassView holder,
                             Symbol* name, resolution::MethodInfo::MethodKind* kind,
                             bool allow_future_reserved) {
@@ -1799,14 +1805,12 @@ void Resolver::check_method(ast::Method* method, resolution::ClassView holder,
         report_error(name_or_dot, "Constructors can't be abstract");
       }
 
-      HasExplicitReturnVisitor visitor;
-      visitor.visit(method);
       // The constructor of a state contains the initializers of its fields. They can't
       //   return, which is reported later.
-      bool has_explicit_return = visitor.result() &&
+      bool is_factory = has_explicit_return(method) &&
           method->statemachine_kind() != StateMachineKind::GENERATED;
 
-      if (!has_explicit_return) {
+      if (!is_factory) {
         if (class_is_interface) {
           report_error(name_or_dot, "Interfaces can't have constructors");
         } else if (holder->is_mixin()) {
@@ -1815,7 +1819,7 @@ void Resolver::check_method(ast::Method* method, resolution::ClassView holder,
           }
         }
       }
-      if (has_explicit_return) {
+      if (is_factory) {
         *kind = resolution::MethodInfo::FACTORY;
       } else {
         *kind = resolution::MethodInfo::CONSTRUCTOR;
