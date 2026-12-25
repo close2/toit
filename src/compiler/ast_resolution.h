@@ -99,7 +99,7 @@ View<Information> make(Args&&... args) {
 // Nested expressions restore their enclosing source when they finish.
 class Origin {
  public:
-  explicit Origin(ast::Node* syntax) : previous_(current_) { current_ = syntax; }
+  explicit Origin(ast::Node* syntax);
   ~Origin() { current_ = previous_; }
   Origin(const Origin&) = delete;
   Origin& operator=(const Origin&) = delete;

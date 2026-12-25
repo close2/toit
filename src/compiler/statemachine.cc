@@ -67,6 +67,8 @@ namespace compiler {
 // - `become` creates the object of the new state.
 //
 // Finally, [add_statemachine_events] adds the synchronization.
+//
+// Every generated node knows the node of the source that it stands for. See `with_range`.
 
 using namespace ast;
 
@@ -117,6 +119,7 @@ class BecomeCollector : public TraversingVisitor {
 
 template<typename T> T* with_range(T* node, Source::Range range) {
   node->set_range(range);
+  node->set_origin(resolution::Origin::current());
   return node;
 }
 
@@ -348,6 +351,7 @@ void Translator::collect_state(Class* source, State* outer) {
 
 void Translator::collect_members(State* state) {
   for (auto parameter : state->source->parameters()) {
+    resolution::Origin origin(parameter);
     if (parameter->is_block()) {
       report_error(parameter, "Parameters of states can't be blocks");
       continue;
@@ -366,6 +370,7 @@ void Translator::collect_members(State* state) {
     collect_field(state, field, parameter->type());
   }
   for (auto member : state->source->members()) {
+    resolution::Origin origin(member);
     if (!member->name_or_dot()->is_Identifier() ||
         member->name_or_dot()->as_Identifier()->data() == Symbols::constructor) {
       report_error(member, "States can't have constructors. Use 'enter' instead");
@@ -776,6 +781,7 @@ Class* Translator::create_machine() {
   };
 
   for (auto member : machine_->members()) {
+    resolution::Origin origin(member);
     if (member->is_Field()) {
       members.add(member);
       continue;
@@ -908,6 +914,7 @@ Class* Translator::create_root() {
       continue;
     }
     auto method = event.method;
+    resolution::Origin origin(method);
     auto range = method->selection_range();
     auto copy = with_range(zone_new<Method>(identifier(method->safe_name()->data(), range),
                                        copy_type(method->return_type()),
@@ -932,6 +939,7 @@ Class* Translator::create_root() {
 
 Class* Translator::create_state(State* state) {
   auto source = state->source;
+  resolution::Origin origin(source);
   auto range = source->selection_range();
   ListBuilder<Declaration*> members;
   ListBuilder<Parameter*> constructor_parameters;
@@ -969,6 +977,7 @@ Class* Translator::create_state(State* state) {
   // The fields. They are initialized in the constructor, so that they can use the parameters.
   for (auto parameter : source->parameters()) {
     if (parameter->is_block()) continue;  // Already reported as error.
+    resolution::Origin origin(parameter);
     auto name = parameter->name();
     constructor_parameters.add(with_range(zone_new<Parameter>(identifier(name->data(), name->selection_range()),
                                                          static_cast<Expression*>(null),
@@ -982,6 +991,7 @@ Class* Translator::create_state(State* state) {
     auto& member = state->members.at(signature);
     if (member.field == null) continue;
     auto field = member.field->as_Field();
+    resolution::Origin origin(field);
     auto initializer = field->initializer();
     bool is_parameter = false;
     for (auto parameter : source->parameters()) {
@@ -1020,6 +1030,7 @@ Class* Translator::create_state(State* state) {
                         Expression* return_type,
                         List<Parameter*> parameters,
                         StateMachineKind kind) {
+    resolution::Origin origin(method);
     auto ast_name = method->safe_name();
     if (ast_name->data() != name) ast_name = identifier(name, ast_name->selection_range());
     auto copy = with_range(zone_new<Method>(ast_name, return_type, method->is_setter(),
@@ -1036,6 +1047,7 @@ Class* Translator::create_state(State* state) {
   };
 
   for (auto hook : state->hooks) {
+    resolution::Origin origin(hook);
     auto name = hook->safe_name()->data();
     auto hook_range = hook->selection_range();
     if (name == Symbols::run) {
@@ -1060,6 +1072,7 @@ Class* Translator::create_state(State* state) {
   for (auto& signature : state->members.keys()) {
     auto& member = state->members.at(signature);
     if (member.method == null) continue;
+    resolution::Origin origin(member.method);
     auto kind = StateMachineKind::STATE_LOCAL;
     if (member.owner == null) {
       kind = StateMachineKind::EVENT_OVERRIDE;
@@ -1107,6 +1120,7 @@ Class* Translator::create_state(State* state) {
 }
 
 List<Class*> Translator::translate() {
+  resolution::Origin origin(machine_);
   info_->machine = info_;
   collect_machine();
   for (auto source : machine_->states()) collect_state(source, null);

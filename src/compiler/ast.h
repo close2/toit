@@ -125,6 +125,12 @@ class Node {
 
   void set_range(Source::Range value) { range_ = value; }
 
+  /// The node that was parsed.
+  ///
+  /// This is the node itself, unless it was generated, as for statemachines.
+  Node* origin() { return origin_ == null ? this : origin_; }
+  void set_origin(Node* origin) { origin_ = origin; }
+
   void print();
 
 #define DECLARE(name)                              \
@@ -137,6 +143,7 @@ NODES(DECLARE)
 
  private:
   Source::Range range_;
+  Node* origin_ = null;
   resolution::AstNode* resolution_ = null;
 };
 

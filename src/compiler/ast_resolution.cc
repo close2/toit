@@ -24,9 +24,13 @@ namespace resolution {
 
 thread_local ast::Node* Origin::current_ = null;
 
+Origin::Origin(ast::Node* syntax) : previous_(current_) {
+  current_ = syntax->origin();
+}
+
 void AstNode::attach(ast::Node* syntax) {
   ASSERT(syntax != null);
-  syntax_ = syntax;
+  syntax_ = syntax->origin();
   syntax->set_resolution(this);
 }
 
