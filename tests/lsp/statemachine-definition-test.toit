@@ -68,6 +68,18 @@ statemachine Door:
 /*                               ^
   [closed]
 */
+    after --ms=since:
+/*             ^
+  [since]
+*/
+      local-method
+/*    ^
+  [local-method]
+*/
+      counter += since
+/*    ^
+  [counter]
+*/
 
 main:
   door := Door

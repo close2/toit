@@ -22,3 +22,4 @@ statemachine Door:
 
     state slim:
       open by: become wide
+      after --ms=since: become wide

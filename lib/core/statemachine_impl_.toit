@@ -309,6 +309,37 @@ class __StateMachine__:
   __leave-hook_ [block] -> none:
     __change_.try_: critical-do --no-respect-deadline: block.call
 
+  /**
+  Variant of $__enter-hook_ for states with `after`.
+
+  The time starts after `enter`, so that it can depend on what `enter` did. It also
+    starts if `enter` failed, as the machine is in the state then. A `become` in
+    the $block leaves this method: the state is left again, and needs no timer.
+  */
+  __enter-hook-with-timer_ state/__State__ [block] -> none:
+    __enter-hook_ block
+    __arm-timer_ state
+
+  /** Starts the timer for the `after` of the $state. */
+  __arm-timer_ state/__State__ -> none:
+    __change_.try_: __state-timers_.add state (Time.monotonic-us + state.__after-us_)
+
+  /** Variant of $__leave-hook_ for states with `after`. */
+  __leave-hook-with-timer_ state/__State__ [block] -> none:
+    __state-timers_.remove state
+    __leave-hook_ block
+
+  /**
+  Runs the code of `after` as an event, unless the $state was left in the meantime.
+
+  If the code waits, and another event leaves the state, then the code ends there. As
+    for `run`, this isn't an error: nobody could catch the exception.
+  */
+  __fire-timer_ state/__State__ -> none:
+    catch --unwind=(: not (it == "STATE_CHANGED" and not __is-active_ state)):
+      __event_:
+        if __is-active_ state: state.__after_
+
   __is-active_ state/__State__ -> bool:
     current/__State__? := __state_
     while current:
@@ -380,6 +411,129 @@ class __State__:
   /** The implementation of $__start-run_ for states with `run`. */
   __start-existing-run_ machine/__StateMachine__ -> none:
     if not __run-task_: __run-task_ = __StateRun__ machine this
+
+  // The rest is only used for states with `after`. The compiler overrides these
+  //   methods, and adds the fields for the timer.
+
+  /** The machine. */
+  __machine_ -> __StateMachine__: throw "UNREACHABLE"
+
+  /** The code of `after`. Only called in an event, while the state is active. */
+  __after_ -> none:
+
+  /** The time of `after` in microseconds. */
+  __after-us_ -> int: throw "UNREACHABLE"
+
+  /** When the timer ends, as value of $Time.monotonic-us. */
+  __timer-deadline_ -> int: throw "UNREACHABLE"
+  __timer-deadline_= deadline/int -> none:
+
+  /** The position in the heap of $__StateTimers__. Negative, if the timer isn't active. */
+  __timer-index_ -> int: return -1
+  __timer-index_= index/int -> none:
+
+  /** The `enter` of a state with `after`, but without `enter`. */
+  __enter-timer_ -> none:
+    __machine_.__arm-timer_ this
+
+  /** The `leave` of a state with `after`, but without `leave`. */
+  __leave-timer_ -> none:
+    __state-timers_.remove this
+
+__state-timers_/__StateTimers__ ::= __StateTimers__
+
+/**
+The timers for the `after` of all statemachines of the program.
+
+There is one task that waits for the next timer. It only exists while there are
+  timers, so that it doesn't keep the program alive. A state that waits thus doesn't
+  need a task of its own.
+
+The code of `after` runs in a new task. It can take as long as it wants, without
+  delaying the timers of other machines.
+*/
+class __StateTimers__:
+  // A binary heap of the states with an active timer. The earliest one is first.
+  heap_/List ::= []
+  // Where the task waits.
+  queue_/__Monitor__ ::= __Monitor__
+  task_/Task_? := null
+
+  add state/__State__ deadline/int -> none:
+    state.__timer-deadline_ = deadline
+    heap_.add state
+    index := move-up_ state heap_.size - 1
+    if not task_:
+      task_ = (task --name="State timers":: run_) as Task_
+    else if index == 0:
+      // The task waits for a later timer.
+      queue_.resume_ --state-changed
+
+  /** Removes the timer of the $state. Does nothing if the timer isn't active. */
+  remove state/__State__ -> none:
+    index := state.__timer-index_
+    if index < 0: return
+    state.__timer-index_ = -1
+    last/__State__ := heap_.remove-last
+    if heap_.is-empty:
+      // Let the task end. Otherwise, it would keep the program alive.
+      queue_.resume_ --state-changed
+      return
+    if identical last state: return
+    if (move-up_ last index) == index: move-down_ last index
+
+  /** Moves the $state from the free position $index towards the first position. */
+  move-up_ state/__State__ index/int -> int:
+    deadline := state.__timer-deadline_
+    while index > 0:
+      parent-index := (index - 1) >> 1
+      parent/__State__ := heap_[parent-index]
+      if parent.__timer-deadline_ <= deadline: break
+      heap_[index] = parent
+      parent.__timer-index_ = index
+      index = parent-index
+    heap_[index] = state
+    state.__timer-index_ = index
+    return index
+
+  /** Moves the $state from the free position $index towards the end. */
+  move-down_ state/__State__ index/int -> none:
+    deadline := state.__timer-deadline_
+    size := heap_.size
+    while true:
+      child-index := 2 * index + 1
+      if child-index >= size: break
+      child/__State__ := heap_[child-index]
+      if child-index + 1 < size:
+        other/__State__ := heap_[child-index + 1]
+        if other.__timer-deadline_ < child.__timer-deadline_:
+          child = other
+          child-index++
+      if deadline <= child.__timer-deadline_: break
+      heap_[index] = child
+      child.__timer-index_ = index
+      index = child-index
+    heap_[index] = state
+    state.__timer-index_ = index
+
+  run_ -> none:
+    self := Task_.current
+    timer := self.acquire-timer_ queue_
+    try:
+      while not heap_.is-empty:
+        state/__State__ := heap_.first
+        deadline := state.__timer-deadline_
+        if Time.monotonic-us >= deadline:
+          remove state
+          machine := state.__machine_
+          task --name="State timer":: machine.__fire-timer_ state
+        else:
+          timer.arm deadline
+          queue_.await_ self
+    finally:
+      // There must be no yield between the last look at the heap and this assignment.
+      task_ = null
+      self.release-timer_ timer
 
 /** The task for the `run` code of a state. */
 class __StateRun__:

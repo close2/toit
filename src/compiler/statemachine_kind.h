@@ -28,6 +28,8 @@ enum class StateMachineKind {
   STATE_DISPATCHED,  // As STATE_LOCAL, but inner states have their own implementation.
   HOOK,              // `enter` and `leave`.
   HOOK_RUN,          // `run`.
+  HOOK_AFTER,        // The code of `after`.
+  HOOK_AFTER_TIME,   // The time of `after`.
   GENERATED,         // Not written by the user.
 };
 
