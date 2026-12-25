@@ -259,6 +259,19 @@ class StatementPrinter {
       *result = render_prefixed("return ", value, indentation);
       return true;
     }
+    if (expression->is_Become()) {
+      Become* become = expression->as_Become();
+      // The new state and its arguments have the same layout as a call.
+      bool is_call_primitive;
+      Call* call = zone_new<Call>(become->state(),
+                                  become->arguments(),
+                                  is_call_primitive = false);
+      call->set_range(become->state()->selection_range());
+      FormatOutput value;
+      if (!formatted(call, indentation, &value)) return false;
+      *result = render_prefixed("become ", value, indentation);
+      return true;
+    }
     if (expression->is_DeclarationLocal()) {
       DeclarationLocal* declaration = expression->as_DeclarationLocal();
       std::string prefix;

@@ -110,6 +110,10 @@ class AstComparator {
     if (!equiv_list(a->interfaces(), b->interfaces())) return false;
     if (!equiv_list(a->mixins(), b->mixins())) return false;
     if (!equiv_list(a->members(), b->members())) return false;
+    // Only statemachines and their states have these.
+    if (a->is_initial() != b->is_initial()) return false;
+    if (!equiv_list(a->parameters(), b->parameters())) return false;
+    if (!equiv_list(a->states(), b->states())) return false;
     return true;
   }
 
@@ -209,6 +213,11 @@ class AstComparator {
 
   bool equiv_return(Return* a, Return* b) {
     return equiv_opt(a->value(), b->value());
+  }
+
+  bool equiv_become(Become* a, Become* b) {
+    if (!equiv_opt(a->state(), b->state())) return false;
+    return equiv_list(a->arguments(), b->arguments());
   }
 
   bool equiv_unary(Unary* a, Unary* b) {
@@ -395,6 +404,7 @@ class AstComparator {
     if (a->is_For()) return equiv_for(a->as_For(), b->as_For());
     if (a->is_TryFinally()) return equiv_try_finally(a->as_TryFinally(), b->as_TryFinally());
     if (a->is_Return()) return equiv_return(a->as_Return(), b->as_Return());
+    if (a->is_Become()) return equiv_become(a->as_Become(), b->as_Become());
     if (a->is_Unary()) return equiv_unary(a->as_Unary(), b->as_Unary());
     if (a->is_Binary()) return equiv_binary(a->as_Binary(), b->as_Binary());
     if (a->is_Call()) return equiv_call(a->as_Call(), b->as_Call());

@@ -24,5 +24,12 @@ bool format_method_header(ast::Method* method,
                           FormatOutput* result,
                           const FormatStyle& style = FormatStyle());
 
+/// Formats the header of a state in a statemachine.
+bool format_state_header(ast::Class* state,
+                         Source* source,
+                         int base_indentation,
+                         FormatOutput* result,
+                         const FormatStyle& style = FormatStyle());
+
 } // namespace compiler
 } // namespace toit

@@ -7,6 +7,7 @@
 
 #include "format_unit.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -310,6 +311,35 @@ class UnitPrinter {
     return true;
   }
 
+  /// Returns the end of the line with the colon that ends the header of the state.
+  int state_header_end(Class* state) const {
+    int offset = state->parameters().is_empty()
+        ? end(state->name())
+        : end(state->parameters().last());
+    const uint8* bytes = source_->text();
+    while (offset < source_->size() &&
+           (bytes[offset] != ':' || offset_is_in_comment(offset))) {
+      offset++;
+    }
+    return facts()->lines()[facts()->line_index_at(offset)].to;
+  }
+
+  bool state(Class* state, int indentation, std::string* result) {
+    int header_to = state_header_end(state);
+    if (comments_->has_unconsumed_in(start(state), header_to)) {
+      *result = verbatim(state, indentation);
+      return true;
+    }
+    FormatOutput header;
+    if (!format_state_header(state,
+                             source_,
+                             indentation,
+                             &header,
+                             style_)) return false;
+    *result = header.render(indentation);
+    return members(state, header_to, indentation, result);
+  }
+
   bool class_(Class* klass, int indentation, std::string* result) {
     if (has_comment_on_first_line(klass)) {
       *result = verbatim(klass, indentation);
@@ -322,6 +352,8 @@ class UnitPrinter {
       case Class::INTERFACE: header += "interface "; break;
       case Class::MONITOR: header += "monitor "; break;
       case Class::MIXIN: header += "mixin "; break;
+      case Class::STATEMACHINE: header += "statemachine "; break;
+      case Class::STATE: UNREACHABLE();
     }
     std::string name;
     if (!flat(klass->name(), &name)) return false;
@@ -347,12 +379,27 @@ class UnitPrinter {
         header += " " + text;
       }
     }
-    header += ":";
+    *result = header + ":";
+    int header_to = facts()->lines()[facts()->line_index_at(start(klass))].to;
+    return members(klass, header_to, indentation, result);
+  }
 
+  /// Returns the members and the states of the class in the order of the source.
+  std::vector<Node*> ordered_members(Class* klass) const {
+    std::vector<Node*> result;
+    for (auto member : klass->members()) result.push_back(member);
+    for (auto state : klass->states()) result.push_back(state);
+    std::sort(result.begin(), result.end(), [this](Node* a, Node* b) {
+      return start(a) < start(b);
+    });
+    return result;
+  }
+
+  /// Appends the members of the class to the result, which contains the header.
+  bool members(Class* klass, int cursor, int indentation, std::string* result) {
     std::vector<std::string> members;
-    int cursor = facts()->lines()[facts()->line_index_at(start(klass))].to;
     Node* previous_member = null;
-    for (auto member : klass->members()) {
+    for (auto member : ordered_members(klass)) {
       std::string text;
       std::string prefix;
       if (!leading(member,
@@ -372,7 +419,6 @@ class UnitPrinter {
       previous_member = member;
       cursor = end(member);
     }
-    *result = header;
     if (!members.empty()) *result += "\n" + join(members, "\n\n");
     return true;
   }
@@ -380,7 +426,12 @@ class UnitPrinter {
   bool declaration(Node* node, int indentation, std::string* result) {
     if (node->is_Field()) return field(node->as_Field(), indentation, result);
     if (node->is_Method()) return method(node->as_Method(), indentation, result);
-    if (node->is_Class()) return class_(node->as_Class(), indentation, result);
+    if (node->is_Class()) {
+      Class* klass = node->as_Class();
+      return klass->is_state()
+          ? state(klass, indentation, result)
+          : class_(klass, indentation, result);
+    }
     return false;
   }
 };

@@ -968,6 +968,7 @@ void Compiler::analyze(List<const char*> source_paths,
 }
 
 bool Compiler::format(const char* source_path, const char* out_path) {
+  Zone zone;
   FilesystemHybrid filesystem(source_path);
   SourceManager sources(&filesystem);
   PathBuilder path(&filesystem);

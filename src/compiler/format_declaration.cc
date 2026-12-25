@@ -17,16 +17,27 @@ using namespace ast;
 
 namespace {
 
-class MethodHeaderPrinter {
+/// Prints the header of a method, or of a state in a statemachine.
+class HeaderPrinter {
  public:
-  MethodHeaderPrinter(Method* method,
-                      Source* source,
-                      int base_indentation,
-                      const FormatStyle& style)
-      : method_(method)
+  HeaderPrinter(const std::string& modifiers,
+                Expression* name,
+                bool is_setter,
+                List<Parameter*> parameters,
+                Expression* return_type,
+                bool has_body,
+                Source* source,
+                int base_indentation,
+                const FormatStyle& style)
+      : name_(name)
+      , is_setter_(is_setter)
+      , ast_parameters_(parameters)
+      , ast_return_type_(return_type)
+      , has_body_(has_body)
       , source_(source)
       , base_indentation_(base_indentation)
-      , style_(style) {}
+      , style_(style)
+      , prefix_(modifiers) {}
 
   bool run(FormatOutput* result) {
     if (!prepare()) return false;
@@ -74,7 +85,11 @@ class MethodHeaderPrinter {
   }
 
  private:
-  Method* method_;
+  Expression* name_;
+  bool is_setter_;
+  List<Parameter*> ast_parameters_;
+  Expression* ast_return_type_;
+  bool has_body_;
   Source* source_;
   int base_indentation_;
   const FormatStyle& style_;
@@ -114,20 +129,16 @@ class MethodHeaderPrinter {
   }
 
   bool prepare() {
-    if (method_->is_abstract()) prefix_ += "abstract ";
-    if (method_->is_static()) prefix_ += "static ";
-
     std::string name;
-    if (!expression(method_->name_or_dot(), &name)) return false;
+    if (!expression(name_, &name)) return false;
     prefix_ += name;
-    if (method_->is_setter()) prefix_ += "=";
+    if (is_setter_) prefix_ += "=";
 
-    if (method_->return_type() != null) {
-      if (!expression(method_->return_type(), &return_type_)) return false;
+    if (ast_return_type_ != null) {
+      if (!expression(ast_return_type_, &return_type_)) return false;
     }
-    auto ast_parameters = method_->parameters();
-    for (int i = 0; i < ast_parameters.length(); i++) {
-      Parameter* parameter = ast_parameters[i];
+    for (int i = 0; i < ast_parameters_.length(); i++) {
+      Parameter* parameter = ast_parameters_[i];
       std::string text;
       if (!prepare_parameter(parameter, &text)) return false;
       if (first_named_ < 0 && parameter->is_named()) first_named_ = i;
@@ -141,7 +152,7 @@ class MethodHeaderPrinter {
   }
 
   std::string colon_suffix() const {
-    return method_->body() == null ? std::string() : ":";
+    return has_body_ ? ":" : std::string();
   }
 
   FormatOutput flat_output() const {
@@ -164,7 +175,7 @@ class MethodHeaderPrinter {
     for (int i = split_at; i < static_cast<int>(parameters_.size()); i++) {
       result.add_line(style_.continuation_step, parameters_[i]);
     }
-    if (method_->body() != null) {
+    if (has_body_) {
       if (split_at == static_cast<int>(parameters_.size())) {
         result.append(":");
       } else {
@@ -179,7 +190,7 @@ class MethodHeaderPrinter {
     for (const auto& parameter : parameters_) {
       result.add_line(style_.continuation_step, parameter);
     }
-    if (method_->body() != null) result.add_line(0, ":");
+    if (has_body_) result.add_line(0, ":");
     return result;
   }
 };
@@ -193,7 +204,40 @@ bool format_method_header(Method* method,
                           const FormatStyle& style) {
   ASSERT(method != null && source != null && result != null);
   ASSERT(base_indentation >= 0);
-  MethodHeaderPrinter printer(method, source, base_indentation, style);
+  std::string modifiers;
+  if (method->is_abstract()) modifiers += "abstract ";
+  if (method->is_static()) modifiers += "static ";
+  HeaderPrinter printer(modifiers,
+                        method->name_or_dot(),
+                        method->is_setter(),
+                        method->parameters(),
+                        method->return_type(),
+                        method->body() != null,
+                        source,
+                        base_indentation,
+                        style);
+  return printer.run(result);
+}
+
+bool format_state_header(Class* state,
+                         Source* source,
+                         int base_indentation,
+                         FormatOutput* result,
+                         const FormatStyle& style) {
+  ASSERT(state != null && source != null && result != null);
+  ASSERT(state->is_state());
+  ASSERT(base_indentation >= 0);
+  bool is_setter;
+  bool has_body;
+  HeaderPrinter printer(state->is_initial() ? "initial state " : "state ",
+                        state->name(),
+                        is_setter = false,
+                        state->parameters(),
+                        null,
+                        has_body = true,
+                        source,
+                        base_indentation,
+                        style);
   return printer.run(result);
 }
 

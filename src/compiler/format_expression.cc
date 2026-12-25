@@ -69,6 +69,7 @@ bool is_static_receiver_candidate(Expression* expression) {
 bool needs_call_argument_parentheses(Expression* expression) {
   return expression->is_Call() || expression->is_Binary() ||
       expression->is_If() || expression->is_DeclarationLocal() ||
+      expression->is_Become() ||
       (expression->is_Unary() &&
        expression->as_Unary()->kind() == Token::NOT);
 }
@@ -335,8 +336,25 @@ class ExpressionPrinter {
   }
 
   std::string flat_call(Call* call, int outer_precedence) {
-    std::string result = flat(call->target(), PRECEDENCE_POSTFIX);
-    for (auto argument : call->arguments()) {
+    std::string result = flat(call->target(), PRECEDENCE_POSTFIX) +
+        flat_arguments(call->arguments());
+    return outer_precedence == PRECEDENCE_NONE
+        ? result
+        : "(" + result + ")";
+  }
+
+  std::string flat_become(Become* become, int outer_precedence) {
+    std::string result = "become " +
+        flat(become->state(), PRECEDENCE_POSTFIX) +
+        flat_arguments(become->arguments());
+    return outer_precedence == PRECEDENCE_NONE
+        ? result
+        : "(" + result + ")";
+  }
+
+  std::string flat_arguments(List<Expression*> arguments) {
+    std::string result;
+    for (auto argument : arguments) {
       Expression* inner = peel_parentheses(argument);
       if (argument->is_NamedArgument()) {
         result += " " + flat_named_argument(argument->as_NamedArgument());
@@ -351,9 +369,7 @@ class ExpressionPrinter {
         result += " " + flat(argument, PRECEDENCE_NONE);
       }
     }
-    return outer_precedence == PRECEDENCE_NONE
-        ? result
-        : "(" + result + ")";
+    return result;
   }
 
   template<typename T>
@@ -434,6 +450,9 @@ class ExpressionPrinter {
     }
     if (expression->is_Call()) {
       return flat_call(expression->as_Call(), outer_precedence);
+    }
+    if (expression->is_Become()) {
+      return flat_become(expression->as_Become(), outer_precedence);
     }
     if (expression->is_NamedArgument()) {
       return flat_named_argument(expression->as_NamedArgument());
