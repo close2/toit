@@ -15,9 +15,14 @@
 
 #include "../top.h"
 
-#ifdef TOIT_ESP32
+#if defined(TOIT_ESP32) && defined(CONFIG_TOIT_ENABLE_IP)
 
 #include <esp_netif.h>
+
+#elif defined(TOIT_EC618)
+
+// EC618: lwIP is initialized by the protocol stack (cmsStartPs).
+// No additional init needed here.
 
 #elif defined(TOIT_USE_LWIP)
 
@@ -60,7 +65,7 @@ namespace toit {
 
 bool needs_gc = false;
 
-#if defined(TOIT_ESP32) || defined(TOIT_USE_LWIP)
+#if (defined(TOIT_FREERTOS) && defined(CONFIG_TOIT_ENABLE_IP)) || defined(TOIT_USE_LWIP)
 
 static bool is_toit_error(int err) {
   return FIRST_TOIT_ERROR >= err && err >= LAST_TOIT_ERROR;
@@ -90,8 +95,8 @@ String* lwip_strerror(Process* process, err_t err) {
   };
 
   static const char* custom_strerr[] = {
-             "Host name lookup failure"                 /* ERR_NAME_LOOKUP_FAILURE -126  */
-             "Connection closed due to memory pressure" /* ERR_MEM_NON_RECOVERABLE -127 */
+             "Host name lookup failure",                 /* ERR_NAME_LOOKUP_FAILURE -126  */
+             "Connection closed due to memory pressure", /* ERR_MEM_NON_RECOVERABLE -127 */
   };
 
   const char* str = "Unknown network error";
@@ -99,7 +104,10 @@ String* lwip_strerror(Process* process, err_t err) {
   if (err <= 0 && static_cast<unsigned>(-err) < sizeof(error_names) / sizeof(error_names[0])) {
     str = error_names[-err];
   } else if (is_toit_error(err)) {
-    str = custom_strerr[err - FIRST_TOIT_ERROR];
+    unsigned index = FIRST_TOIT_ERROR - err;
+    if (index < sizeof(custom_strerr) / sizeof(custom_strerr[0])) {
+      str = custom_strerr[index];
+    }
   }
   return process->allocate_string(str);
 }
@@ -109,6 +117,40 @@ Object* lwip_error(Process* process, err_t err) {
   String* str = lwip_strerror(process, err);
   if (str == null) FAIL(ALLOCATION_FAILED);
   return Primitive::mark_as_error(str);
+}
+
+pbuf* lwip_detach_pbuf(pbuf* p) {
+#if LWIP_SUPPORT_CUSTOM_PBUF
+  bool has_custom = false;
+  for (pbuf* q = p; q != null; q = q->next) {
+    if ((q->flags & PBUF_FLAG_IS_CUSTOM) != 0) {
+      has_custom = true;
+      break;
+    }
+  }
+  if (!has_custom) return p;
+  // One heap pbuf per pbuf of the chain, so no allocation is larger than
+  // a received segment.
+  pbuf* copy = null;
+  for (pbuf* q = p; q != null; q = q->next) {
+    if (q->len == 0 && copy != null) continue;
+    pbuf* n = pbuf_alloc(PBUF_RAW, q->len, PBUF_RAM);
+    if (n == null) {
+      if (copy != null) pbuf_free(copy);
+      return null;
+    }
+    memcpy(n->payload, q->payload, q->len);
+    if (copy == null) {
+      copy = n;
+    } else {
+      pbuf_cat(copy, n);
+    }
+  }
+  pbuf_free(p);
+  return copy;
+#else
+  return p;
+#endif
 }
 
 LwipEventSource* LwipEventSource::instance_ = null;
@@ -184,6 +226,8 @@ LwipEventSource::LwipEventSource()
 #if defined(TOIT_ESP32)
   // Create the LWIP thread.
   esp_netif_init();
+#elif defined(TOIT_EC618)
+  // lwIP is already initialized by the protocol stack (cmsStartPs).
 #else
   // LWIP defaults to using rand() to get randomness, but that returns the same
   // numbers (eg for local ports) every time, unless it is seeded.  That can
@@ -228,7 +272,7 @@ void LwipEventSource::on_thread(void* arg) {
   OS::signal_all(lwip->call_done());
 }
 
-#else // defined(TOIT_ESP32) || defined(TOIT_USE_LWIP)
+#else // (defined(TOIT_FREERTOS) && defined(CONFIG_TOIT_ENABLE_IP)) || defined(TOIT_USE_LWIP)
 
 MODULE_IMPLEMENTATION(dhcp, MODULE_DHCP)
 
@@ -236,6 +280,6 @@ PRIMITIVE(wait_for_lwip_dhcp_on_linux) {
   return process->null_object();
 }
 
-#endif // defined(TOIT_ESP32) || defined(TOIT_USE_LWIP)
+#endif // (defined(TOIT_FREERTOS) && defined(CONFIG_TOIT_ENABLE_IP)) || defined(TOIT_USE_LWIP)
 
 } // namespace toit

@@ -31,44 +31,60 @@ class Rpc implements SystemMessageHandler_:
         process-send_ pid SYSTEM-RPC-REQUEST_ [ id, name, arguments ]
     return sequential ? (sequencer_.do send) : send.call
 
+  /** Fails outstanding calls to a process whose termination was observed. */
+  peer-terminated pid/int -> none:
+    synchronizer_.peer-terminated pid
+
   on-message type gid pid reply -> none:
     assert: type == SYSTEM-RPC-REPLY_
+    if reply is not List or reply.size < 3 or reply[0] is not int: return
     id/int := reply[0]
+    if not (synchronizer_.expects id pid): return
+    if reply[1] is not bool: return
     is-exception/bool := reply[1]
+    if is-exception and reply.size < 4: return
     result/any := reply[2]
     if is-exception: result = RpcException_ result reply[3]
-    synchronizer_.receive id result
+    synchronizer_.receive id pid result
 
 class RpcException_:
   exception/any
   trace/any
   constructor .exception .trace:
 
+/** An outstanding call: the process it went to, and its result once known. */
+class RpcCall_:
+  pid/int
+  result/any := RpcSynchronizer_.EMPTY
+
+  constructor .pid:
+
 monitor RpcSynchronizer_:
   static EMPTY ::= Object
 
-  map_/Map ::= {:}
+  calls_/Map ::= {:}
   id_/int := 0
 
   send pid/int [send] -> any:
     id := id_
     id_ = id > 0x3fff_ffff ? 0 : id + 1
 
-    map := map_
-    result/any := EMPTY
+    // Negative destinations are aliases for the system process.
+    // Replies carry its actual PID, not the alias used to submit the request.
+    call := RpcCall_ (pid < 0 ? SYSTEM-PROCESS-ID_ : pid)
+    calls := calls_
     try:
-      map[id] = EMPTY
+      calls[id] = call
       // Lock is kept during the non-blocking send.
       if send.call id pid:
-        await:
-          result = map[id]
-          not identical EMPTY result
+        await: not identical EMPTY call.result
     finally: | is-exception exception |
-      map.remove id
+      calls.remove id
       if is-exception:
         if exception.value == DEADLINE-EXCEEDED-ERROR or Task.current.is-canceled:
           process-send_ pid SYSTEM-RPC-CANCEL_ [ id ]
 
+    result := call.result
     if result is not RpcException_:
       if not identical EMPTY result: return result
       throw "NO_SUCH_PROCESS"
@@ -78,12 +94,21 @@ monitor RpcSynchronizer_:
     if trace: rethrow exception trace
     throw exception
 
-  receive id/int value/any -> none:
-    map_.update id --if-absent=(: return): | existing |
-      // Unless the existing value indicates that we are ready to receive
-      // the result of the RPC call, we discard it.
-      if not identical EMPTY existing: return
-      value
+  peer-terminated pid/int -> none:
+    calls_.do: | id/int call/RpcCall_ |
+      if call.pid == pid and identical EMPTY call.result:
+        call.result = RpcException_ "NO_SUCH_PROCESS" null
+
+  expects id/int pid/int -> bool:
+    call/RpcCall_? := calls_.get id
+    return call != null and call.pid == pid
+
+  receive id/int pid/int value/any -> none:
+    call/RpcCall_? := calls_.get id
+    if not call or call.pid != pid: return
+    // Unless the existing value indicates that we are ready to receive
+    // the result of the RPC call, we discard it.
+    if identical EMPTY call.result: call.result = value
 
 /**
 Objects that are RPC-serializable can be serialized to a RPC-compatible

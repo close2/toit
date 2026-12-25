@@ -129,11 +129,30 @@ interface Pin:
     return Pin num --output
 
   /**
-  Opens a GPIO pin on $num in a custom mode.
+  Opens a GPIO pin on $num in input mode.
 
-  If the pin is to be used by another peripheral, both $input and $output can be
-    left as `false`. The library that uses the pin should call $configure with the
-    configuration it needs.
+  While the pin is in input mode, $pull-up and $pull-down resistors are applied as
+    configured.
+
+  See $(constructor num --output) for more information on the remaining parameters.
+  */
+  constructor num/int
+      --input/True
+      --pull-up/bool=false
+      --pull-down/bool=false
+      --open-drain/bool=false
+      --allow-restricted/bool=false
+      --value/int=0:
+    return Pin_ num
+        --input
+        --pull-up=pull-up
+        --pull-down=pull-down
+        --open-drain=open-drain
+        --allow-restricted=allow-restricted
+        --value=value
+
+  /**
+  Opens a GPIO pin on $num in output mode, optionally also enabling $input.
 
   If a pin should be used both as $input and as an $output, $open-drain is often needed to
     avoid short-circuits. See $configure for more information.
@@ -146,8 +165,8 @@ interface Pin:
     $value parameter.
   */
   constructor num/int
+      --output/True
       --input/bool=false
-      --output/bool=false
       --pull-up/bool=false
       --pull-down/bool=false
       --open-drain/bool=false
@@ -155,10 +174,34 @@ interface Pin:
       --value/int=0:
     return Pin_ num
         --input=input
-        --output=output
+        --output
         --pull-up=pull-up
         --pull-down=pull-down
         --open-drain=open-drain
+        --allow-restricted=allow-restricted
+        --value=value
+
+  /**
+  Opens a GPIO pin on $num without configuring its direction.
+
+  Deprecated: Provide --input or --output. For peripheral libraries, provide the
+    integer GPIO number instead of a Pin.
+
+  The library that uses the pin should call $configure with the configuration it needs.
+
+  See $(constructor num --output) for more information on the remaining parameters.
+  */
+  constructor num/int
+      --pull-up/bool=false
+      --pull-down/bool=false
+      --open-drain/bool=false
+      --allow-restricted/bool=false
+      --value/int=0:
+    return Pin_ num
+        --pull-up=pull-up
+        --pull-down=pull-down
+        --open-drain=open-drain
+        --allow-restricted=allow-restricted
         --value=value
 
   /**
@@ -557,19 +600,19 @@ class Pin_ extends PinBase:
       --open-drain/bool
       --value/int?:
     if not value: value = -1
-    gpio-config_ num pull-up pull-down input output open-drain value
+    gpio-config_ resource_ pull-up pull-down input output open-drain value
 
   /**
   See $Pin.get.
   */
   get -> int:
-    return gpio-get_ num
+    return gpio-get_ resource_
 
   /**
   See Pin.set.
   */
   set value/int:
-    gpio-set_ num value
+    gpio-set_ resource_ value
 
   /**
   See $Pin.wait-for.
@@ -577,7 +620,7 @@ class Pin_ extends PinBase:
   wait-for value -> none:
     if get == value: return
     state_.clear-state GPIO-STATE-EDGE-TRIGGERED_
-    config-timestamp := gpio-config-interrupt_ resource_ true
+    config-timestamp := gpio-config-interrupt_ resource_ true value
     try:
       // Make sure the pin didn't change to the expected value while we
       // were setting up the interrupt.
@@ -605,13 +648,13 @@ class Pin_ extends PinBase:
         if get == value: return
     finally:
       if resource_:
-        gpio-config-interrupt_ resource_ false
+        gpio-config-interrupt_ resource_ false 0
 
   /**
   See $Pin.set-open-drain.
   */
   set-open-drain value/bool:
-    gpio-set-open-drain_ num value
+    gpio-set-open-drain_ resource_ value
 
   /**
   See $Pin.set-pull.
@@ -624,7 +667,7 @@ class Pin_ extends PinBase:
     value := 0
     if up: value = 1
     if down: value = -1
-    gpio-set-pull_ num value
+    gpio-set-pull_ resource_ value
 
 
 /**
@@ -929,6 +972,9 @@ The given $value is either `null` (no pin), an integer GPIO number (new API),
 */
 to-pin-num_ value/any -> int:
   if value == null: return -1
+  if system.platform == system.PLATFORM-ZEPHYR:
+    if value is int and value >= 0: return value
+    throw "INVALID_ARGUMENT"
   if value is int: return value
   if value is Pin: return -((value as Pin).num + 2)
   throw "INVALID_ARGUMENT"
@@ -963,25 +1009,25 @@ gpio-use_ resource-group num allow-restricted:
 gpio-unuse_ resource-group num:
   #primitive.gpio.unuse
 
-gpio-config_ num pull-up pull-down input output open-drain value:
+gpio-config_ resource pull-up pull-down input output open-drain value:
   #primitive.gpio.config
 
-gpio-get_ num:
+gpio-get_ resource:
   #primitive.gpio.get
 
-gpio-set_ num value:
+gpio-set_ resource value:
   #primitive.gpio.set
 
-gpio-config-interrupt_ resource enabled/bool:
+gpio-config-interrupt_ resource enabled/bool value/int:
   #primitive.gpio.config-interrupt
 
 gpio-last-edge-trigger-timestamp_ resource:
   #primitive.gpio.last-edge-trigger-timestamp
 
-gpio-set-open-drain_ num value/bool:
+gpio-set-open-drain_ resource value/bool:
   #primitive.gpio.set-open-drain
 
-gpio-set-pull_ num value/int:
+gpio-set-pull_ resource value/int:
   #primitive.gpio.set-pull
 
 gpio-linux-list-chips_ -> List:

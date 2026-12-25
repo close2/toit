@@ -19,7 +19,7 @@
 #include <esp_wifi.h>
 #endif
 
-#if defined(TOIT_ESP32) && defined(CONFIG_TOIT_ENABLE_IP) || defined(TOIT_USE_LWIP)
+#if defined(TOIT_FREERTOS) && defined(CONFIG_TOIT_ENABLE_IP) || defined(TOIT_USE_LWIP)
 #include <lwip/ip_addr.h>
 
 #include "../resource.h"
@@ -93,7 +93,7 @@ class SocketResourceGroup : public ResourceGroup {
 
 int LwipSocket::on_accept(tcp_pcb* tpcb, err_t err) {
   if (err != ERR_OK) {
-    // Currently this only happend when a SYN is received and
+    // Currently this only happens when a SYN is received and
     // there is not enough memory.  In this case err is ERR_MEM.
     // We do this to trigger a GC.  The counterpart will retransmit the
     // SYN.
@@ -104,10 +104,10 @@ int LwipSocket::on_accept(tcp_pcb* tpcb, err_t err) {
     return err;
   }
 
+  // On failure new_backlog_socket has aborted the new connection and
+  // requested a GC. The listening socket itself is fine, so don't flag an
+  // error on it.
   int result = new_backlog_socket(tpcb);
-  if (result != ERR_OK) {
-    socket_error(err);
-  }
   send_state();
   return result;
 }
@@ -124,15 +124,24 @@ int LwipSocket::on_connected(err_t err) {
   return err;
 }
 
-void LwipSocket::on_read(pbuf* p, err_t err) {
+err_t LwipSocket::on_read(pbuf* p, err_t err) {
   if (err != ERR_OK) {
     socket_error(err);
-    return;
+    return ERR_OK;
   }
 
   if (p == null) {
     read_closed_ = true;
   } else {
+    // The data stays here until it is read or the socket is closed, which
+    // can be after the network interface that received it is gone.
+    pbuf* detached = lwip_detach_pbuf(p);
+    if (detached == null) {
+      // LwIP keeps the refused data and delivers it again later.
+      socket_error(ERR_MEM);
+      return ERR_MEM;
+    }
+    p = detached;
     pbuf* e = read_buffer_;
     if (e != null) {
       pbuf_cat(e, p);
@@ -142,6 +151,7 @@ void LwipSocket::on_read(pbuf* p, err_t err) {
   }
 
   send_state();
+  return ERR_OK;
 }
 
 void LwipSocket::on_wrote(word length) {
@@ -177,7 +187,15 @@ void LwipSocket::send_state() {
 
   if (read_buffer_ != null) state |= TCP_READ;
   if (!backlog_.is_empty()) state |= TCP_READ;
-  if (!send_closed_ && tpcb() != null && tcp_sndbuf(tpcb()) > 0) state |= TCP_WRITE;
+  // The tpcb of a listening socket is a 'struct tcp_pcb_listen', which is
+  // smaller than a 'struct tcp_pcb' and has no send buffer. Reading
+  // 'snd_buf' from it would read past the end of the listen pcb.
+  if (kind_ == kConnection &&
+      !send_closed_ &&
+      tpcb() != null &&
+      tcp_sndbuf(tpcb()) > 0) {
+    state |= TCP_WRITE;
+  }
   if (read_closed_) state |= TCP_READ;
   if (error_ != ERR_OK) state |= TCP_ERROR;
   if (needs_gc) state |= TCP_NEEDS_GC;
@@ -200,8 +218,11 @@ int LwipSocket::new_backlog_socket(tcp_pcb* tpcb) {
   LwipSocket* socket = _new LwipSocket(resource_group(), kConnection);
   if (socket == null) {
     // We are not in a primitive, so we can't retry the operation.
-    // We return ERR_ABRT to tell LwIP that the connection is dead.
+    // We abort the connection and return ERR_ABRT to tell LwIP that it is
+    // gone. LwIP assumes that a callback returning ERR_ABRT has already
+    // aborted the pcb, so without the tcp_abort the pcb would leak.
     // We also trigger a GC so at least the next one will succeed.
+    tcp_abort(tpcb);
     needs_gc = true;
     return ERR_ABRT;
   }
@@ -239,9 +260,6 @@ PRIMITIVE(listen) {
   ByteArray* resource_proxy = process->object_heap()->allocate_proxy();
   if (resource_proxy == null) FAIL(ALLOCATION_FAILED);
 
-  LwipSocket* socket = _new LwipSocket(resource_group, LwipSocket::kListening);
-  if (socket == null) FAIL(MALLOC_FAILED);
-
   ip_addr_t bind_address;
   if (address->is_empty() || address->slow_equals("0.0.0.0")) {
     bind_address = *IP_ADDR_ANY;
@@ -251,6 +269,9 @@ PRIMITIVE(listen) {
     // We currently only implement binding to localhost or IN_ADDR_ANY.
     FAIL(UNIMPLEMENTED);
   }
+
+  LwipSocket* socket = _new LwipSocket(resource_group, LwipSocket::kListening);
+  if (socket == null) FAIL(MALLOC_FAILED);
 
   CAPTURE6(
       SocketResourceGroup*, resource_group,
@@ -277,13 +298,16 @@ PRIMITIVE(listen) {
       return lwip_error(process, err);
     }
 
-    // The call to tcp_listen_with_backlog frees or reallocates the tpcb we
-    // pass to it, so there is no need to close that one.
-    tpcb = tcp_listen_with_backlog(tpcb, capture.backlog);
-    if (tpcb == null) {
+    // On success, tcp_listen_with_backlog_and_err frees the tpcb we pass to
+    // it. On failure (ERR_MEM, or ERR_USE when another socket already listens
+    // on the port) the tpcb is untouched and must be closed.
+    tcp_pcb* listen_tpcb = tcp_listen_with_backlog_and_err(tpcb, capture.backlog, &err);
+    if (listen_tpcb == null) {
       delete capture.socket;
-      FAIL(MALLOC_FAILED);
+      tcp_close(tpcb);
+      return lwip_error(process, err);
     }
+    tpcb = listen_tpcb;
 
     capture.socket->set_tpcb(tpcb);
     tcp_arg(tpcb, capture.socket);
@@ -460,11 +484,16 @@ PRIMITIVE(write) {
     int to = Utils::min<int>(tcp_sndbuf(capture.socket->tpcb()), capture.to);
     if (to == 0) return Smi::from(-1);
 
+#ifdef TOIT_EC618
+    // EC618's lwIP has extra parameters: RAI, exception data, sequence number.
+    err_t err = tcp_write(capture.socket->tpcb(), capture.content, to, TCP_WRITE_FLAG_COPY, 0, 0, 0);
+#else
     err_t err = tcp_write(capture.socket->tpcb(), capture.content, to, TCP_WRITE_FLAG_COPY);
+#endif
     if (err == ERR_OK) {
-      if (tcp_nagle_disabled(capture.socket->tpcb())) {
-        tcp_output(capture.socket->tpcb());
-      }
+      // tcp_write only queues data. tcp_output applies Nagle and sends
+      // whatever the current window and algorithm permit.
+      tcp_output(capture.socket->tpcb());
 
       capture.socket->set_send_pending(capture.socket->send_pending() + to);
       tcp_sent(capture.socket->tpcb(), LwipSocket::on_wrote);
@@ -598,7 +627,6 @@ PRIMITIVE(set_option) {
       case TCP_NO_DELAY:
         if (capture.raw == process->true_object()) {
           tcp_nagle_disable(capture.socket->tpcb());
-          // Flush when disabling Nagle.
           tcp_output(capture.socket->tpcb());
         } else if (capture.raw == process->false_object()) {
           tcp_nagle_enable(capture.socket->tpcb());
@@ -632,4 +660,4 @@ PRIMITIVE(gc) {
 
 } // namespace toit
 
-#endif // defined(TOIT_ESP32) && defined(CONFIG_TOIT_ENABLE_IP) || defined(TOIT_USE_LWIP)
+#endif // defined(TOIT_FREERTOS) && defined(CONFIG_TOIT_ENABLE_IP) || defined(TOIT_USE_LWIP)

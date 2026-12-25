@@ -25,6 +25,8 @@
 #include <ctype.h>
 #include <limits.h>
 #include <unistd.h>
+#include <algorithm>
+#include <stdarg.h>
 #include <stdio.h>
 #include <fcntl.h>
 
@@ -601,14 +603,14 @@ class LineReader {
 
  /// Returns the next line without terminating `\n`.
  ///
- /// The returned string has been allocated with malloc.
+ /// The returned string belongs to the current compilation zone.
  char* next(const char* kind, bool must_be_non_empty = true) {
   auto characters_read = getline(&line_, &line_size_, file_);
   if (characters_read <= (must_be_non_empty ? 1 : 0)) {
     FATAL("LANGUAGE SERVER ERROR - Expected %s", kind);
   }
   line_[characters_read - 1] = '\0';  // Remove trailing newline.
-  return strdup(line_);
+  return Zone::current()->strdup(line_);
  }
 
  int next_int(const char* kind) {
@@ -635,6 +637,7 @@ Compiler::~Compiler() {
 }
 
 void Compiler::language_server(const Compiler::Configuration& compiler_config) {
+  Zone zone;
   // The language server uses a strict protocol over stdin/stdout, so switching
   // to binary mode on windows.
 #ifdef TOIT_WINDOWS
@@ -667,8 +670,7 @@ void Compiler::language_server(const Compiler::Configuration& compiler_config) {
   }
   LspProtocol* lsp_protocol = new LspProtocol(writer);
 
-  // We generally don't explicitly keep track of memory, but here we might need
-  // to release resources.
+  // These objects own external resources and are destroyed before the zone.
   Defer del { [&] {
       delete fs;
       delete fs_protocol;
@@ -923,6 +925,7 @@ bool read_from_pipe(int fd, void* buffer, int requested_bytes) {
 void Compiler::analyze(List<const char*> source_paths,
                        const Compiler::Configuration& compiler_config,
                        bool for_dependencies) {
+  Zone zone;
   // We accept '/' paths on Windows as well.
   // For simplicity (and consistency) switch to localized ones in the compiler.
   source_paths = FilesystemLocal::to_local_path(source_paths);
@@ -1066,6 +1069,9 @@ static void send_pipeline_result(int write_fd, const Pipeline::Result& pipeline_
     while (size > 0) {
       auto written = write(write_fd, data, size);
       if (written == -1 && errno == EAGAIN) continue;
+      // The parent went away (for example, it was killed). Nobody is
+      // interested in the result anymore, so exit without dumping core.
+      if (written == -1 && errno == EPIPE) exit(EXIT_FAILURE);
       if (written == -1) {
         FATAL("Couldn't write to pipe");
       }
@@ -1123,10 +1129,11 @@ SnapshotBundle Compiler::compile(const char* source_path,
                                  const char* direct_script,
                                  const char* out_path,
                                  const Compiler::Configuration& compiler_config) {
+  Zone zone;
   // We accept '/' paths on Windows as well.
   // For simplicity (and consistency) switch to localized ones in the compiler.
-  source_path = FilesystemLocal::to_local_path(source_path);
-  out_path = FilesystemLocal::to_local_path(out_path);
+  source_path = Zone::current()->own_malloc(FilesystemLocal::to_local_path(source_path));
+  out_path = Zone::current()->own_malloc(FilesystemLocal::to_local_path(out_path));
   FilesystemHybrid fs(source_path);
   SourceManager source_manager(&fs);
   CompilationDiagnostics diagnostics(&source_manager,
@@ -1408,6 +1415,9 @@ Source* CompletionPipeline::_load_file(const char* path, const PackageLock& pack
     auto range = result->range(start_offset, offset);
     int len = offset - start_offset;
     auto dash_canonicalized = IdentifierValidator::canonicalize(&text[start_offset], len);
+    Defer free_canonicalized { [&] {
+      if (dash_canonicalized != &text[start_offset]) free(const_cast<uint8*>(dash_canonicalized));
+    } };
     auto canonicalized = symbol_canonicalizer()->canonicalize_identifier(dash_canonicalized, &dash_canonicalized[len]);
     if (canonicalized.kind == Token::Kind::IDENTIFIER) {
       handler()->set_and_emit_prefix(canonicalized.symbol, range);
@@ -1564,7 +1574,7 @@ static const uint8* wrap_direct_script_expression(const char* direct_script, Dia
     diagnostics->report_error("Command line expression does not support newline");
     exit(1);
   }
-  const uint8* text = unsigned_cast(strdup((header + direct_script).c_str()));
+  const uint8* text = unsigned_cast(Zone::current()->strdup((header + direct_script).c_str()));
   return text;
 }
 
@@ -1676,6 +1686,9 @@ static AddSegmentResult add_segment(PathBuilder* path_builder,
   if (result != AddSegmentResult::NOT_FOUND) return result;
 
   const char* old_style = IdentifierValidator::deprecated_underscore_identifier(segment, strlen(segment));
+  Defer free_old_style { [&] {
+    if (old_style != segment) free(const_cast<char*>(old_style));
+  } };
   if (old_style == segment) {
     // Didn't contain any '-'.
     return AddSegmentResult::NOT_FOUND;
@@ -1892,6 +1905,7 @@ Source* Pipeline::_load_import(ast::Unit* unit,
       next_segment = segments[segments.length() - 1]->data().c_str();
     } else {
       next_segment = IdentifierValidator::canonicalize(name.c_str(), name.size());
+      if (next_segment != name.c_str()) Zone::current()->own_malloc(next_segment);
     }
     auto result = add_segment(&import_path_builder,
                               next_segment,
@@ -1919,7 +1933,7 @@ Source* Pipeline::_load_import(ast::Unit* unit,
     auto segment_id = segments[i];
     auto segment = segment_id->data();
     if (segment_id->is_LspSelection()) {
-      lsp_path = import_path_builder.strdup();
+      lsp_path = Zone::current()->strdup(import_path_builder.c_str());
       lsp_segment = segment.c_str();
     }
     bool is_last_segment = i == segments.length() - 1;
@@ -1946,7 +1960,7 @@ Source* Pipeline::_load_import(ast::Unit* unit,
       } else {
         // We didn't find the toit file.
         // Keep the toit file path for error reporting.
-        const char* error_path = import_path_builder.strdup();
+        const char* error_path = Zone::current()->strdup(import_path_builder.c_str());
 
         // Give it another try, this time duplicating the last segment.
         // For example, for `import foo` we search for `foo.toit` and `foo/foo.toit`.
@@ -2111,7 +2125,7 @@ std::vector<ast::Unit*> Pipeline::_parse_units(List<const char*> source_paths,
       if (import_source == null) {
         ASSERT(diagnostics()->encountered_error());
         bool is_error_unit = true;
-        auto error_unit = _new ast::Unit(is_error_unit);
+        auto error_unit = zone_new<ast::Unit>(is_error_unit);
         import->set_unit(error_unit);
         units.push_back(error_unit);
         continue;
@@ -2155,14 +2169,16 @@ static void assign_global_ids(List<ir::Global*> globals) {
 }
 
 static bool check_sdk(const std::string& constraint, Diagnostics* diagnostics) {
-  semver_t constraint_semver;
+  semver_t constraint_semver = {};
+  Defer free_constraint { [&] { semver_free(&constraint_semver); } };
   ASSERT(constraint[0] == '^');
   int status = semver_parse(&constraint.c_str()[1], &constraint_semver);
   // We checked the version already during parsing of the lock file. So we know
   // the parsing must work.
   ASSERT(status == 0);
 
-  semver_t compiler_semver;
+  semver_t compiler_semver = {};
+  Defer free_version { [&] { semver_free(&compiler_semver); } };
   const char* compiler_version = vm_git_version();
   ASSERT(compiler_version[0] == 'v');
   status = semver_parse(&compiler_version[1], &compiler_semver);
@@ -2202,6 +2218,142 @@ static void drop_abstract_methods(ir::Program* ir_program) {
     }
     klass->replace_methods(remaining_methods.build());
   }
+}
+
+// Checks architectural bytecode-format limits that are independent of
+// backend code generation and should be reported during analysis as well as
+// compilation:
+// - Method, constructor, block, and lambda arity (including implicit
+//   parameters and lambda-captured variables).
+// - Simultaneously-in-scope local blocks (and nested try/finally unwind
+//   frames), which are stack-bound in the VM and cannot be spilled.
+class MethodLimitChecker : public ir::TraversingVisitor {
+ public:
+  explicit MethodLimitChecker(Diagnostics* diagnostics)
+      : diagnostics_(diagnostics) {}
+
+  void visit_Method(ir::Method* node) {
+    int max_arity = toit::Method::max_arity();
+    int arity = node->resolution_shape().max_arity();
+    if (arity > max_arity) {
+      report_error(node->range(),
+                   "Too many parameters: %d, including implicit ones (maximum %d)",
+                   arity, max_arity);
+    }
+    if (!node->has_body()) return;
+
+    int old_blocks = current_blocks_;
+    int old_max_blocks = max_blocks_;
+    int old_try_slots = current_try_slots_;
+    int old_max_slots = max_slots_;
+    current_blocks_ = 0;
+    max_blocks_ = 0;
+    current_try_slots_ = 0;
+    max_slots_ = 0;
+
+    node->body()->accept(this);
+    check_stack_limits(node->range());
+
+    current_blocks_ = old_blocks;
+    max_blocks_ = old_max_blocks;
+    current_try_slots_ = old_try_slots;
+    max_slots_ = old_max_slots;
+  }
+
+  void visit_Code(ir::Code* node) {
+    int max_arity = toit::Method::max_arity();
+    int arity = node->is_block()
+        ? node->parameters().length() + 1  // Implicit block argument.
+        : node->parameters().length() + node->captured_count();
+    if (arity > max_arity) {
+      bool has_captured = !node->is_block() && node->captured_count() > 0;
+      report_error(node->range(),
+                   has_captured
+                       ? "Too many parameters and captured variables: %d (maximum %d)"
+                       : "Too many parameters: %d, including implicit ones (maximum %d)",
+                   arity, max_arity);
+    }
+
+    int old_blocks = current_blocks_;
+    int old_max_blocks = max_blocks_;
+    int old_try_slots = current_try_slots_;
+    int old_max_slots = max_slots_;
+    current_blocks_ = 0;
+    max_blocks_ = 0;
+    current_try_slots_ = 0;
+    max_slots_ = 0;
+
+    node->body()->accept(this);
+    check_stack_limits(node->range());
+
+    current_blocks_ = old_blocks;
+    max_blocks_ = old_max_blocks;
+    current_try_slots_ = old_try_slots;
+    max_slots_ = old_max_slots;
+  }
+
+  void visit_Sequence(ir::Sequence* node) {
+    int old_blocks = current_blocks_;
+    TraversingVisitor::visit_Sequence(node);
+    current_blocks_ = old_blocks;
+  }
+
+  void visit_AssignmentDefine(ir::AssignmentDefine* node) {
+    node->right()->accept(this);
+    if (node->local()->is_block()) {
+      current_blocks_++;
+      max_blocks_ = std::max(max_blocks_, current_blocks_);
+      max_slots_ = std::max(max_slots_, current_blocks_ + current_try_slots_);
+    }
+  }
+
+  void visit_TryFinally(ir::TryFinally* node) {
+    // The try body is a nested block (ir::Code) with its own stack frame.
+    node->body()->accept(this);
+    // While the finally handler runs, 4 slots remain on the enclosing stack
+    // frame (1 for the try block and 3 for the unwind frame).
+    current_try_slots_ += 4;
+    max_slots_ = std::max(max_slots_, current_blocks_ + current_try_slots_);
+    node->handler()->accept(this);
+    current_try_slots_ -= 4;
+  }
+
+ private:
+  Diagnostics* diagnostics_;
+  int current_blocks_ = 0;
+  int max_blocks_ = 0;
+  int current_try_slots_ = 0;
+  int max_slots_ = 0;
+
+  void check_stack_limits(Source::Range range) {
+    int max_height = toit::Method::max_encodable_height();
+    if (max_blocks_ > max_height) {
+      report_error(range,
+                   "Too many local blocks: %d (maximum %d)",
+                   max_blocks_, max_height);
+    } else if (max_slots_ > max_height) {
+      report_error(range,
+                   "Too many local blocks and nested finally blocks: "
+                   "needs at least %d stack slots (maximum %d)",
+                   max_slots_, max_height);
+    }
+  }
+
+  void report_error(Source::Range range, const char* format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    if (range.is_valid()) {
+      diagnostics_->report_error(range, format, arguments);
+    } else {
+      diagnostics_->report_error(format, arguments);
+    }
+    va_end(arguments);
+  }
+};
+
+static void check_method_limits(ir::Program* ir_program, Diagnostics* diagnostics) {
+  MethodLimitChecker checker(diagnostics);
+  ir_program->accept(&checker);
 }
 
 toit::Program* construct_program(ir::Program* ir_program,
@@ -2427,6 +2579,7 @@ Pipeline::Result Pipeline::run(List<const char*> source_paths, bool propagate) {
   statistics.switch_phase(PipelineStatistics::RESOLUTION);
   ir::Program* ir_program = resolve(units, ENTRY_UNIT_INDEX, CORE_UNIT_INDEX);
   sort_classes(ir_program->classes());
+  check_method_limits(ir_program, diagnostics());
 
   bool encountered_error_before_type_checks = diagnostics()->encountered_error();
 

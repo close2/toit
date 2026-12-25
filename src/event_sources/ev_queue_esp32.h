@@ -23,11 +23,23 @@
 #include "../os.h"
 #include "../utils.h"
 
-#define GPIO_QUEUE_SIZE 32
-#define UART_QUEUE_SIZE 32
-#define STDIN_QUEUE_SIZE 4
-
 namespace toit {
+
+constexpr int GPIO_QUEUE_SIZE = 32;
+constexpr int UART_QUEUE_SIZE = 32;
+
+// Queue-set entries reserved for queues owned by each peripheral subsystem.
+// Each subsystem has a static_assert next to its resource implementation so a
+// new chip with more peripherals points at the reservation that must grow. A
+// new EventQueueResource subsystem must add its own reservation here and to
+// MAX_QUEUE_SET_SIZE.
+constexpr int UART_EVENT_QUEUE_SIZE = 5 * UART_QUEUE_SIZE;
+constexpr int STDIN_EVENT_QUEUE_SIZE = 4;
+constexpr int I2C_EVENT_QUEUE_SIZE = 3;
+constexpr int I2S_EVENT_QUEUE_SIZE = 6;
+constexpr int RMT_EVENT_QUEUE_SIZE = 8;
+constexpr int ESPNOW_EVENT_QUEUE_SIZE = 3;
+constexpr int SPI_EVENT_QUEUE_SIZE = 12;
 
 struct GpioEvent {
   word pin;
@@ -36,19 +48,30 @@ struct GpioEvent {
 
 class EventQueueResource : public Resource {
 public:
-  EventQueueResource(ResourceGroup* group, QueueHandle_t queue)
+  // A subclass with non-null queues must account for their lengths in the
+  // queue-set reservations above.
+  EventQueueResource(ResourceGroup* group, QueueHandle_t queue, QueueHandle_t secondary_queue = null)
       : Resource(group)
-      , queue_(queue){}
+      , queue_(queue)
+      , secondary_queue_(secondary_queue) {}
 
   virtual ~EventQueueResource() {};
 
   // Might be accessed from interrupt handlers. On the ESP32 it thus needs to be
   // in IRAM, or be marked as inline.
   FORCE_INLINE QueueHandle_t queue() const { return queue_; }
+  FORCE_INLINE QueueHandle_t secondary_queue() const { return secondary_queue_; }
+  FORCE_INLINE bool handles_queue(QueueHandle_t queue) const {
+    return queue_ == queue || secondary_queue_ == queue;
+  }
 
   // Receives one event with a zero timeout.  Provides the data argument for the
   // dispatch call on the event source.  Returns whether an event was available.
   virtual bool receive_event(word* data) { return false; }
+  virtual bool receive_event(QueueHandle_t queue, word* data) {
+    ASSERT(queue == queue_);
+    return receive_event(data);
+  }
 
   // Checks if the pin number matches the resource it dispatches with the new
   // value.
@@ -58,6 +81,7 @@ public:
 
 private:
   QueueHandle_t queue_; // Note: The queue is freed from the driver uninstall.
+  QueueHandle_t secondary_queue_;
 };
 
 class EventQueueEventSource : public EventSource, public Thread {

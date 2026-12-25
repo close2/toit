@@ -28,6 +28,7 @@
 #include <freertos/task.h>
 #include <hal/efuse_hal.h>
 #include <malloc.h>
+#include <sdkconfig.h>
 #include <sys/time.h>
 #include <sys/queue.h>
 
@@ -36,6 +37,7 @@
 #include "heap_report.h"
 #include "memory.h"
 #include "os.h"
+#include "os_condition_wait.h"
 #include "rtc_memory_esp32.h"
 #include "scheduler.h"
 #include "utils.h"
@@ -59,6 +61,12 @@
   #include <esp32s3/rtc.h>
 #else
   #error "Unknown target"
+#endif
+
+#if defined(CONFIG_ESP32_ECO3_CACHE_LOCK_FIX) && !defined(CONFIG_ESP_INT_WDT)
+  // ESP-IDF's runtime check in freertos/app_startup.c uses assert(), which is
+  // compiled out when CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE=y.
+  #error "CONFIG_ESP32_ECO3_CACHE_LOCK_FIX requires CONFIG_ESP_INT_WDT"
 #endif
 
 #include "uuid.h"
@@ -130,24 +138,48 @@ void OS::close(int fd) {
 // of that slot, or a timed-out wait, can leave notification bits behind for an
 // unrelated condition variable wait on the same task. A stale semaphore give
 // can only cause a conventional spurious wakeup on its owning thread.
-__thread SemaphoreHandle_t condition_wake_semaphore_ = null;
+struct ConditionWaitPlatform {
+  using Signal = SemaphoreHandle_t;
+  using Timer = esp_timer_handle_t;
+  using Callback = esp_timer_cb_t;
 
-struct ConditionWaitTimer {
-  SemaphoreHandle_t wake;
-  SemaphoreHandle_t callback_complete;
-  esp_timer_handle_t timer;
+  static Signal create_signal() { return xSemaphoreCreateBinary(); }
+  static void delete_signal(Signal signal) { vSemaphoreDelete(signal); }
+  static Timer create_timer(Callback callback, void* arg) {
+    esp_timer_create_args_t args{};
+    args.callback = callback;
+    args.arg = arg;
+    args.name = "toit condition wait";
+    Timer timer = null;
+    if (esp_timer_create(&args, &timer) != ESP_OK) return null;
+    return timer;
+  }
+  static void delete_timer(Timer timer) {
+    if (esp_timer_delete(timer) != ESP_OK) FATAL("unable to delete condition wait timer");
+  }
 };
+
+using ConditionWaitTimer = ConditionWaitResources<ConditionWaitPlatform>;
 
 // A native thread can only wait on one condition variable at a time, so one
 // timer per thread is sufficient. Toit task timers are multiplexed separately
 // by TimerEventSource; they do not each block a native thread.
+//
+// Threads spawned through Thread::spawn prepare their resources before the
+// task starts, so their first timed wait cannot fail on allocation. Threads
+// supplied by the platform (the main task) use the thread-local fallback and
+// allocate on their first wait.
 __thread ConditionWaitTimer condition_wait_timer_{};
+__thread ConditionWaitTimer* prepared_condition_wait_timer_ = null;
+
+static ConditionWaitTimer* condition_wait_resources() {
+  return prepared_condition_wait_timer_ == null ? &condition_wait_timer_ : prepared_condition_wait_timer_;
+}
 
 static SemaphoreHandle_t current_condition_wake_semaphore() {
-  if (condition_wake_semaphore_ == null) {
-    condition_wake_semaphore_ = xSemaphoreCreateBinary();
-  }
-  return condition_wake_semaphore_;
+  ConditionWaitTimer* result = condition_wait_resources();
+  if (!result->initialize_wake()) FATAL("unable to allocate condition wait semaphore");
+  return result->wake;
 }
 
 static void condition_wait_timeout(void* arg) {
@@ -161,20 +193,9 @@ static void condition_wait_timeout(void* arg) {
 }
 
 static ConditionWaitTimer* current_condition_wait_timer() {
-  ConditionWaitTimer* result = &condition_wait_timer_;
-  if (result->timer == null) {
-    result->wake = current_condition_wake_semaphore();
-    result->callback_complete = xSemaphoreCreateBinary();
-    if (result->wake == null || result->callback_complete == null) {
-      FATAL("unable to allocate condition wait timer semaphores");
-    }
-    esp_timer_create_args_t args{};
-    args.callback = condition_wait_timeout;
-    args.arg = result;
-    args.name = "toit condition wait";
-    if (esp_timer_create(&args, &result->timer) != ESP_OK) {
-      FATAL("unable to allocate condition wait timer");
-    }
+  ConditionWaitTimer* result = condition_wait_resources();
+  if (!result->initialize(condition_wait_timeout)) {
+    FATAL("unable to allocate condition wait timer");
   }
   return result;
 }
@@ -203,6 +224,9 @@ class ConditionVariable {
 
   bool wait_us(int64 us) {
     if (us <= 0LL) return false;
+    // The esp_timer computes an absolute alarm time from the delay, which
+    // must not overflow.
+    if (us > OS::MAX_WAIT_US) us = OS::MAX_WAIT_US;
 
     if (!mutex_->is_locked()) {
       FATAL("wait on unlocked mutex");
@@ -333,6 +357,7 @@ __thread Thread* current_thread_ = null;
 struct ThreadData {
   TaskHandle_t handle;
   SemaphoreHandle_t terminated;
+  ConditionWaitTimer condition_wait;
 };
 
 Thread::Thread(const char* name)
@@ -353,25 +378,25 @@ static void esp_thread_start(void* arg) {
 void Thread::_boot() {
   auto thread = reinterpret_cast<ThreadData*>(handle_);
   current_thread_ = this;
+  prepared_condition_wait_timer_ = &thread->condition_wait;
   ASSERT(current() == this);
   HeapTagScope scope(ITERATE_CUSTOM_TAGS + OTHER_THREADS_MALLOC_TAG);
   entry();
   // Timed waits always cancel or finish their callback before returning, so
-  // no callback can use these semaphores after the native thread exits.
-  if (condition_wait_timer_.timer != null) {
-    if (esp_timer_delete(condition_wait_timer_.timer) != ESP_OK) {
-      FATAL("unable to delete condition wait timer");
-    }
-    condition_wait_timer_.timer = null;
-    vSemaphoreDelete(condition_wait_timer_.callback_complete);
-    condition_wait_timer_.callback_complete = null;
-  }
-  if (condition_wake_semaphore_ != null) {
-    vSemaphoreDelete(condition_wake_semaphore_);
-    condition_wake_semaphore_ = null;
-  }
+  // no callback can use these resources after the native thread exits.
+  prepared_condition_wait_timer_->dispose();
+  prepared_condition_wait_timer_ = null;
+  // After signaling, do not touch ThreadData or take application locks: the
+  // joiner may delete the data immediately.
   xSemaphoreGive(thread->terminated);
+#ifdef CONFIG_FREERTOS_UNICORE
+  // Self-deletion leaves the task's stack allocated until the idle task runs.
+  // On a single core the joiner is what runs next, so let it delete this task
+  // and reclaim the stack before it starts another worker.
+  while (true) vTaskSuspend(null);
+#else
   vTaskDelete(null);
+#endif
 }
 
 bool Thread::spawn(int stack_size, int core) {
@@ -380,6 +405,14 @@ bool Thread::spawn(int stack_size, int core) {
   if (thread == null) return false;
   thread->terminated = xSemaphoreCreateBinary();
   if (thread->terminated == null) {
+    delete thread;
+    return false;
+  }
+  // The condition-wait resources live as long as the thread. Allocating them
+  // here makes their failure part of the fallible spawn instead of a FATAL in
+  // the thread's first timed wait.
+  if (!thread->condition_wait.initialize(condition_wait_timeout)) {
+    vSemaphoreDelete(thread->terminated);
     delete thread;
     return false;
   }
@@ -397,6 +430,8 @@ bool Thread::spawn(int stack_size, int core) {
     &thread->handle,
     core);
   if (res != pdPASS) {
+    handle_ = null;
+    thread->condition_wait.dispose();
     vSemaphoreDelete(thread->terminated);
     delete thread;
     return false;
@@ -421,6 +456,10 @@ void Thread::join() {
   if (xSemaphoreTake(thread->terminated, portMAX_DELAY) != pdTRUE) {
     FATAL("Thread join failed");
   }
+#ifdef CONFIG_FREERTOS_UNICORE
+  // The worker has signaled and suspended itself; see Thread::_boot.
+  vTaskDelete(thread->handle);
+#endif
   vSemaphoreDelete(thread->terminated);
   delete thread;
   handle_ = null;
@@ -438,6 +477,21 @@ Thread* Thread::current() {
   Thread* result = current_thread_;
   if (result == null) FATAL("thread must be present");
   return result;
+}
+
+Thread* Thread::current_or_null() {
+  return current_thread_;
+}
+
+void Thread::set_current(Thread* thread) {
+  if (thread == null && prepared_condition_wait_timer_ == null) {
+    // A task the VM did not create leaves its ExternalThreadScope. Without a
+    // Thread it cannot have waited before the scope, so the timed-wait
+    // resources it has were allocated in the scope: release them, so that
+    // they are not lost when the task is deleted.
+    condition_wait_timer_.dispose();
+  }
+  current_thread_ = thread;
 }
 
 void OS::set_up() {
@@ -475,12 +529,27 @@ void OS::unlock(Mutex* mutex) { mutex->unlock(); }
 ConditionVariable* OS::allocate_condition_variable(Mutex* mutex) { return _new ConditionVariable(mutex); }
 void OS::wait(ConditionVariable* condition) { condition->wait(); }
 bool OS::wait_us(ConditionVariable* condition, int64 us) { return condition->wait_us(us); }
+bool OS::prepare_timed_wait() { return condition_wait_resources()->initialize(condition_wait_timeout); }
 void OS::signal(ConditionVariable* condition) { condition->signal(); }
 void OS::signal_all(ConditionVariable* condition) { condition->signal_all(); }
 void OS::dispose(ConditionVariable* condition) { delete condition; }
 
+#ifdef CONFIG_TOIT_SYSTEM_HEAP_RESERVE
+static const uword SYSTEM_HEAP_RESERVE = CONFIG_TOIT_SYSTEM_HEAP_RESERVE;
+#else
+static const uword SYSTEM_HEAP_RESERVE = 8 * KB;
+#endif
+
 void* OS::allocate_pages(uword size) {
   size = Utils::round_up(size, TOIT_PAGE_SIZE);
+  // Native code (WiFi, lwIP, Bluetooth) allocates internal memory on demand
+  // and its allocation failures don't make the Toit heap collect garbage.
+  // Refusing the page makes the caller collect garbage and retry, so the
+  // heap does not grow into the memory native code needs.
+  if (SYSTEM_HEAP_RESERVE != 0 && !use_spiram_for_heap()) {
+    uword free = heap_caps_get_free_size(toit_heap_caps_flags_for_heap());
+    if (free < size + SYSTEM_HEAP_RESERVE) return null;
+  }
   HeapTagScope scope(ITERATE_CUSTOM_TAGS + TOIT_HEAP_MALLOC_TAG);
   void* allocation = heap_caps_aligned_alloc(TOIT_PAGE_SIZE, size, toit_heap_caps_flags_for_heap());
   return allocation;
@@ -683,7 +752,7 @@ class HeapSummaryPage {
     memset(void_cast(counts_), 0, sizeof counts_);
     users_ = 0;
     largest_free_ = 0;
-    owning_process_ = null;
+    owning_pid_ = -1;
   }
 
   int register_user(uword tag, uword size) {
@@ -735,7 +804,7 @@ class HeapSummaryPage {
     return "unknown";
   }
 
-  void set_owning_process(Process* process) { owning_process_ = process; }
+  void set_owning_pid(int pid) { owning_pid_ = pid; }
 
  private:
   uword address_;
@@ -747,13 +816,13 @@ class HeapSummaryPage {
   uint16 counts_[NUMBER_OF_MALLOC_TAGS];
   uint16 largest_free_;
   uint16 largest_allocation_;
-  Process* owning_process_;
+  int owning_pid_;
 };
 
 class HeapSummaryCollector {
  public:
   HeapSummaryCollector(word max_pages, Process* current_process)
-      : current_process_(current_process)
+      : current_pid_(current_process == null ? -1 : current_process->id())
       , max_pages_(max_pages) {
     if (max_pages > 0) {
       pages_ = _new HeapSummaryPage[max_pages];
@@ -762,7 +831,7 @@ class HeapSummaryCollector {
     memset(void_cast(sizes_), 0, sizeof sizes_);
     memset(void_cast(counts_), 0, sizeof counts_);
     memset(void_cast(toit_memory_), 0, sizeof toit_memory_);
-    memset(void_cast(processes_), 0, sizeof processes_);
+    memset(void_cast(owners_used_), 0, sizeof owners_used_);
   }
 
   word allocation_requirement() {
@@ -800,26 +869,30 @@ class HeapSummaryCollector {
     counts_[type]++;
   }
 
+  // Attributes the Toit heap pages to their processes. The walk holds the
+  // scheduler lock. The report keeps copies of what it prints about the
+  // processes: a process may be deleted as soon as the lock is released.
   void identify_processes() {
     VM::current()->scheduler()->iterate_process_chunks(this, chunk_callback);
   }
 
-  static void chunk_callback(void* context, Process* process, uword address, uword size) {
-    reinterpret_cast<HeapSummaryCollector*>(context)->chunk_callback(process, address, size);
+  static void chunk_callback(void* context, const Scheduler::ProcessChunkOwner* owner, uword address, uword size) {
+    reinterpret_cast<HeapSummaryCollector*>(context)->chunk_callback(owner, address, size);
   }
 
-  void chunk_callback(Process* process, uword address, uword size) {
+  void chunk_callback(const Scheduler::ProcessChunkOwner* owner, uword address, uword size) {
     for (int i = 0; i < MAX_PROCESSES; i++) {
-      if (processes_[i] == null || processes_[i] == process) {
+      if (!owners_used_[i] || owners_[i].pid == owner->pid) {
         toit_memory_[i] += size;
-        processes_[i] = process;
+        owners_[i] = *owner;
+        owners_used_[i] = true;
         break;
       }
     }
     while (size >= TOIT_PAGE_SIZE) {
       for (int i = 0; i < max_pages_; i++) {
         if (pages_[i].matches(reinterpret_cast<void*>(address))) {
-          pages_[i].set_owning_process(process);
+          pages_[i].set_owning_pid(owner->pid);
         }
       }
       size -= TOIT_PAGE_SIZE;
@@ -858,11 +931,11 @@ class HeapSummaryCollector {
       }
       if (i == TOIT_HEAP_MALLOC_TAG) {
         for (int j = 0; j < MAX_PROCESSES; j++) {
-          if (processes_[j]) {
-            const uint8* uuid = processes_[j]->program()->id();
+          if (owners_used_[j]) {
+            const uint8* uuid = owners_[j].program_id;
             char uuid_buffer[37];
-            bool is_system = VM::current()->scheduler()->is_boot_process(processes_[j]);
-            bool is_current = current_process_ == processes_[j];
+            bool is_system = owners_[j].is_boot_process;
+            bool is_current = current_pid_ == owners_[j].pid;
             sprintf(uuid_buffer, "%08x-%04x-%04x-%04x-%04x%08x",
                 static_cast<int>(Utils::read_unaligned_uint32_be(uuid)),
                 static_cast<int>(Utils::read_unaligned_uint16_be(uuid + 4)),
@@ -874,7 +947,7 @@ class HeapSummaryCollector {
                 static_cast<int>(toit_memory_[j]),
                 static_cast<int>(toit_memory_[j] / TOIT_PAGE_SIZE),
                 is_system ? "system " : is_current ? "current" : "other  ",
-                processes_[j]->id(),
+                owners_[j].pid,
                 uuid_buffer);
           }
         }
@@ -919,8 +992,9 @@ class HeapSummaryCollector {
   uword sizes_[NUMBER_OF_MALLOC_TAGS];
   uword counts_[NUMBER_OF_MALLOC_TAGS];
   uword toit_memory_[MAX_PROCESSES];
-  Process* processes_[MAX_PROCESSES];
-  Process* current_process_;
+  Scheduler::ProcessChunkOwner owners_[MAX_PROCESSES];
+  bool owners_used_[MAX_PROCESSES];
+  const int current_pid_;
   const word max_pages_;
   word dropped_pages_ = 0;
   bool out_of_memory_ = false;

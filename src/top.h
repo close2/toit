@@ -70,6 +70,21 @@
 #if defined(ESP_PLATFORM)
 #define TOIT_ESP32
 #define TOIT_CMPCTMALLOC
+#elif defined(__EC618)
+#define TOIT_EC618
+#include "FreeRTOS.h"
+// cmpctmalloc is enabled for EC618 via heap_7.c which shadows heap_6
+// at link time. We can't change configSUPPORT_DYNAMIC_ALLOC_HEAP in
+// the header because the prebuilt libfreertos.a asserts it's 6.
+#define TOIT_CMPCTMALLOC 1
+// The PLAT SDK defines TRUE/FALSE macros that conflict with Toit's
+// token definitions and other code.
+#undef TRUE
+#undef FALSE
+#elif defined(TOIT_ZEPHYR)
+// Zephyr owns platform startup, scheduling, and hardware drivers.
+#include <zephyr/sys/util.h>
+#undef ARRAY_SIZE
 #elif defined(__APPLE__)
 #define TOIT_DARWIN
 #define TOIT_BSD
@@ -81,15 +96,15 @@
 #define TOIT_POSIX
 #endif
 
-#if defined(TOIT_DARWIN) + defined(TOIT_LINUX) + defined(TOIT_WINDOWS) + defined(TOIT_ESP32) > 1
+#if defined(TOIT_DARWIN) + defined(TOIT_LINUX) + defined(TOIT_WINDOWS) + defined(TOIT_ESP32) + defined(TOIT_EC618) + defined(TOIT_ZEPHYR) > 1
 #error "More than one OS configuration specified"
-#elif defined(TOIT_DARWIN) + defined(TOIT_LINUX) + defined(TOIT_WINDOWS) + defined(TOIT_ESP32) < 1
+#elif defined(TOIT_DARWIN) + defined(TOIT_LINUX) + defined(TOIT_WINDOWS) + defined(TOIT_ESP32) + defined(TOIT_EC618) + defined(TOIT_ZEPHYR) < 1
 #error "No OS configuration specified"
 #endif
 
 #if (__WORDSIZE == 64) || __WIN64
 #define BUILD_64 1
-#elif (__WORDSIZE == 32) || ESP32 || __WIN32
+#elif (__WORDSIZE == 32) || ESP32 || __EC618 || defined(TOIT_ZEPHYR) || __WIN32
 #define BUILD_32 1
 #else
 #error "Expecting a 32 or 64 bit memory model"
@@ -101,7 +116,11 @@
 #define LP64(a,b) a##l##b
 #endif
 
-#ifndef TOIT_FREERTOS
+#if defined(TOIT_FREERTOS) || defined(TOIT_ZEPHYR)
+#define TOIT_EMBEDDED
+#endif
+
+#ifndef TOIT_EMBEDDED
 // For non-embedded applications, this is where we define configuration options
 // that would be determined by the model-specific sdkconfig file on an embedded
 // device.
@@ -166,7 +185,7 @@ static const int TOIT_PAGE_SIZE_LOG2_32 = 12;  // Page size 4kB.
 // keep it small to fit constrained memory. On 32-bit host builds we have
 // plenty of memory, so use the larger 64-bit page size to give Toit stacks
 // the same headroom as the 64-bit build.
-#if defined(BUILD_64) || !defined(TOIT_FREERTOS)
+#if defined(BUILD_64) || !defined(TOIT_EMBEDDED)
 static const int TOIT_PAGE_SIZE_LOG2 = TOIT_PAGE_SIZE_LOG2_64;
 #else
 static const int TOIT_PAGE_SIZE_LOG2 = TOIT_PAGE_SIZE_LOG2_32;

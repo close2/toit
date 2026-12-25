@@ -24,7 +24,7 @@ if ("${CMAKE_SYSTEM_NAME}" MATCHES "Windows" OR "${CMAKE_SYSTEM_NAME}" MATCHES "
   set(UTF_8_MANIFEST_LIB utf8_manifest)
 endif()
 
-if (NOT "${TOIT_SYSTEM_NAME}" MATCHES "esp32")
+if (NOT ${TOIT_IS_EMBEDDED})
   add_custom_target(build_tools)
   add_subdirectory(compiler)
 endif()
@@ -46,6 +46,22 @@ file(GLOB toit_core_SRC
   "*.c"
   "*.cc"
   )
+
+# The EC618 writable-.data relocation table depends on the linked slot ELF, so
+# it cannot be a source-tree input. Start a clean build with an empty table;
+# the top-level EC618 build links provisionally, generates the real
+# table here, rebuilds this archive, and then links/checks the fixed point.
+if (DEFINED EC618_GCC_PATH)
+  set(TOIT_DATA_RELOC_SOURCE "${PROJECT_BINARY_DIR}/generated/toit_data_reloc.c")
+  if (NOT EXISTS "${TOIT_DATA_RELOC_SOURCE}")
+    file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/generated")
+    file(WRITE "${TOIT_DATA_RELOC_SOURCE}"
+      "#include <stdint.h>\n"
+      "const uint32_t toit_data_reloc_count = 0;\n"
+      "const uint32_t toit_data_reloc[1] = {0};\n")
+  endif()
+  list(APPEND toit_core_SRC "${TOIT_DATA_RELOC_SOURCE}")
+endif()
 
 # Sources that are only needed to run a program.
 file(GLOB run_SRC
@@ -102,13 +118,18 @@ file(GLOB porting_sources_SRC
 set(toit_vm_SRC ${toit_vm_runtime_SRC} ${toit_resources_SRC} ${toit_event_sources_SRC}
                 ${lwip_on_linux_sources_SRC} ${gc_sources_SRC})
 
-add_library(
-  toit_core
-  ${toit_core_SRC}
-  )
+# Only the host compiler links toit_core. Defining it for embedded builds adds
+# compile-database entries without the IDF flags.
+if (NOT ${TOIT_IS_EMBEDDED})
+  add_library(
+    toit_core
+    ${toit_core_SRC}
+    )
+endif()
 
 add_library(
   toit_vm
+  ${TOIT_VM_LIBRARY_TYPE}
   ${toit_vm_SRC}
   ${toit_core_SRC}
   )
@@ -142,9 +163,12 @@ foreach (embedded_program ${EMBEDDED_TOIT_PROGRAMS})
   set(EMBEDDED_PROGRAM_IMAGE_CC_${embedded_program} "${GEN_DIR}/${embedded_program}_image.cc")
 endforeach()
 
-add_custom_target(build_boot_snapshot DEPENDS "${EMBEDDED_PROGRAM_SNAPSHOT_CC_toit}")
+add_custom_target(
+  build_boot_snapshot
+  DEPENDS "${EMBEDDED_PROGRAM_SNAPSHOT_CC_toit}" "${EMBEDDED_PROGRAM_SNAPSHOT_CC_toit_run}"
+)
 
-if (NOT "${TOIT_SYSTEM_NAME}" MATCHES "esp32")
+if (NOT ${TOIT_IS_EMBEDDED})
   add_executable(
     toit
     toit.cc
@@ -178,12 +202,16 @@ if (NOT "${TOIT_SYSTEM_NAME}" MATCHES "esp32")
   add_dependencies(build_tools toit_run_image)
 endif()
 
-target_include_directories(toit_core PRIVATE "${TOIT_SDK_SOURCE_DIR}/third_party/dragonbox/include")
+if (NOT ${TOIT_IS_EMBEDDED})
+  target_include_directories(toit_core PRIVATE "${TOIT_SDK_SOURCE_DIR}/third_party/dragonbox/include")
+endif()
 target_include_directories(toit_vm PRIVATE "${TOIT_SDK_SOURCE_DIR}/third_party/dragonbox/include")
 
 # On linux, we need to link statically against libgcc as well.
 if ("${CMAKE_SYSTEM_NAME}" MATCHES "Linux")
-  target_link_libraries(toit_core PRIVATE gpiod::gpiod)
+  if (NOT ${TOIT_IS_EMBEDDED})
+    target_link_libraries(toit_core PRIVATE gpiod::gpiod)
+  endif()
   target_link_libraries(toit_vm PRIVATE gpiod::gpiod)
 
   set(TOIT_LINK_LIBS_LIBGCC -static-libgcc)
@@ -250,7 +278,7 @@ target_link_libraries(
   ${UTF_8_MANIFEST_LIB}
 )
 
-if (NOT "${TOIT_SYSTEM_NAME}" MATCHES "esp32")
+if (NOT ${TOIT_IS_EMBEDDED})
   add_custom_target(build_vessels)
   add_dependencies(build_tools build_vessels)
 
@@ -477,4 +505,4 @@ if (NOT "${TOIT_SYSTEM_NAME}" MATCHES "esp32")
   install(TARGETS toit.run toit.compile
     RUNTIME DESTINATION lib/toit/bin
   )
-endif() # TOIT_SYSTEM_NAME != esp32
+endif() # NOT TOIT_IS_EMBEDDED

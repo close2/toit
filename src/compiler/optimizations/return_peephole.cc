@@ -13,6 +13,8 @@
 // The license can be found in the file `LICENSE` in the top level
 // directory of this repository.
 
+#include "../zone.h"
+
 #include "return_peephole.h"
 
 namespace toit {
@@ -24,9 +26,9 @@ Expression* return_peephole(Return* node) {
   if (node->value()->is_If()) {
     auto old_if = node->value()->as_If();
     // Push the `return` into the `if`.
-    auto new_if = _new If(old_if->condition(),
-                          _new Return(old_if->yes(), false, node->range()),
-                          _new Return(old_if->no(), false, node->range()),
+    auto new_if = zone_new<If>(old_if->condition(),
+                          zone_new<Return>(old_if->yes(), node->depth(), node->range()),
+                          zone_new<Return>(old_if->no(), node->depth(), node->range()),
                           node->range());
     return new_if;
   }

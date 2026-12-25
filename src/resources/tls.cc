@@ -15,7 +15,7 @@
 
 #include "../top.h"
 
-#if !defined(TOIT_FREERTOS) || CONFIG_TOIT_CRYPTO
+#if !defined(TOIT_EMBEDDED) || defined(CONFIG_TOIT_TLS)
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
 #include <mbedtls/chachapoly.h>
 #include <mbedtls/error.h>
@@ -44,6 +44,7 @@
 #include "../scheduler.h"
 #include "../vm.h"
 
+#include "../mbedtls_common.h"
 #include "tls.h"
 #include "x509.h"
 
@@ -119,8 +120,21 @@ static void* tagging_mbedtls_calloc(size_t nelem, size_t size) {
   HeapTagScope scope(ITERATE_CUSTOM_TAGS + BIGNUM_MALLOC_TAG);
   size_t total_size = nelem * size;
   void* result = calloc(1, total_size);
-  if (!result) {
-    VM::current()->scheduler()->gc(null, /* malloc_failed = */ true, /* try_hard = */ true);
+  // The allocation functions of mbedTLS are global: other users of mbedTLS
+  // allocate through this function too, on their own tasks (on the ESP32,
+  // the WiFi supplicant with CONFIG_ESP_WIFI_MBEDTLS_CRYPTO). A thread the
+  // VM did not create does not collect: it gets null, as from mbedTLS's own
+  // calloc, and mbedTLS reports the failure to its caller.
+  // On a thread of the VM that is not a scheduler thread (the TLS thread,
+  // the NimBLE host under LE Secure Connections pairing) the collection
+  // runs on a scheduler thread while this one waits (bounded).
+  // Also guard with OS::prepare_timed_wait(): platform threads such as
+  // app_main, lwip, and sys_evt call Thread::ensure_system_thread() without
+  // a pre-allocated timed-wait timer, so a first timed wait under OOM would
+  // otherwise fail fatally. On spawned VM threads prepare_timed_wait() is a
+  // fast O(1) null check.
+  if (!result && Thread::current_or_null() != null && OS::prepare_timed_wait()) {
+    VM::current()->scheduler()->gc_on_scheduler_thread();
     result = calloc(1, total_size);
   }
   return result;
@@ -337,26 +351,6 @@ MbedTlsSocket::~MbedTlsSocket() {
 
 MODULE_IMPLEMENTATION(tls, MODULE_TLS)
 
-bool is_tls_malloc_failure(int err) {
-  // For some reason Mbedtls doesn't seem to export this mask.
-  static const int MBED_LOW_LEVEL_ERROR_MASK = 0x7f;
-  // Error codes are negative so we use or-not instead of and.
-  int lo_error = err | ~MBED_LOW_LEVEL_ERROR_MASK;
-  int hi_error = err & ~MBED_LOW_LEVEL_ERROR_MASK;
-  if (hi_error == MBEDTLS_ERR_CIPHER_ALLOC_FAILED ||
-      hi_error == MBEDTLS_ERR_ECP_ALLOC_FAILED ||
-      hi_error == MBEDTLS_ERR_MD_ALLOC_FAILED ||
-      lo_error == MBEDTLS_ERR_MPI_ALLOC_FAILED ||
-      lo_error == MBEDTLS_ERR_ASN1_ALLOC_FAILED ||
-      hi_error == MBEDTLS_ERR_PEM_ALLOC_FAILED ||
-      hi_error == MBEDTLS_ERR_PK_ALLOC_FAILED ||
-      hi_error == MBEDTLS_ERR_SSL_ALLOC_FAILED ||
-      hi_error == MBEDTLS_ERR_X509_ALLOC_FAILED) {
-    return true;
-  }
-  return false;
-}
-
 // None of the below messages can be longer than this.
 static size_t MAX_CERT_ERROR_LENGTH = 20;
 
@@ -385,7 +379,7 @@ static const char* CERT_ERRORS[] = {
 };
 
 Object* tls_error(BaseMbedTlsSocket* socket, Process* process, int err) {
-  if (is_tls_malloc_failure(err)) {
+  if (is_mbedtls_malloc_failure(err)) {
     FAIL(MALLOC_FAILED);
   }
   static const size_t BUFFER_LEN = 400;
@@ -435,30 +429,7 @@ Object* tls_error(BaseMbedTlsSocket* socket, Process* process, int err) {
       return Primitive::mark_as_error(str);
     }
   }
-  if (((-err) & 0xff80) == -MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED) {
-    strncpy(buffer, "No root certificate provided.\n", BUFFER_LEN);
-  }
-#ifdef TOIT_FREERTOS
-  // On small platforms we don't want to pay the 14k to have all the error
-  // messages from MbedTLS, so we just print the code and a link to the
-  // explanation.
-  else if (err < 0) {
-    int major = (-err) & 0xff80;
-    int minor = (-err) & ~0xff80;
-    const char* gist = "https://gist.github.com/erikcorry/b25bdcacf3e0086f8a2afb688420678e";
-    if (minor == 0) {
-      snprintf(buffer, BUFFER_LEN, "Mbedtls high level error 0x%04x - see %s", major, gist);
-    } else {
-      snprintf(buffer, BUFFER_LEN, "Mbedtls high level error 0x%04x, low level error 0x%04x - see %s", major, minor, gist);
-    }
-  } else {
-    snprintf(buffer, BUFFER_LEN, "Unknown mbedtls error 0x%x", err);
-  }
-#else
-  else {
-    mbedtls_strerror(err, buffer, BUFFER_LEN);
-  }
-#endif
+  mbedtls_error_message(err, buffer, BUFFER_LEN);
   unsigned used = strlen(buffer);
   if (socket && socket->error_flags() != 0 && used < BUFFER_LEN - 30) {
     buffer[used] = ':';
@@ -495,22 +466,30 @@ PRIMITIVE(set_incoming) {
   ARGS(MbedTlsSocket, socket, Object, incoming, int, from);
   Blob blob;
   if (!incoming->byte_content(process->program(), &blob, STRINGS_OR_BYTE_ARRAYS)) FAIL(WRONG_OBJECT_TYPE);
-  uword length = blob.length() - from;
-  uint8* address;
   if (from < 0 || from > blob.length()) FAIL(INVALID_ARGUMENT);
   // is_byte_array is quite strict.  For example, COW byte arrays are not
   // byte arrays.
-  if (is_byte_array(incoming) && ByteArray::cast(incoming)->has_external_address()) {
-    // We need to neuter the byte array and steal its external data.
-    address = const_cast<uint8*>(blob.address()) + from;
+  if (is_byte_array(incoming) && ByteArray::cast(incoming)->has_owned_external_memory()) {
+    // We need to neuter the byte array and steal its external data.  The
+    // socket frees the packet, so it must get the start of the allocation.
+    uint8* address = const_cast<uint8*>(blob.address());
     ByteArray::cast(incoming)->neuter(process);
+    socket->set_incoming(address, blob.length());
+    socket->set_from(from);
   } else {
-    // We need to take a copy of the incoming.
-    address = reinterpret_cast<uint8*>(malloc(length));
-    if (address == null) FAIL(MALLOC_FAILED);
-    memcpy(address, blob.address() + from, length);
+    // We need to take a copy of the incoming. Allocate the copy before
+    // replacing the previous input, so an allocation failure leaves the
+    // socket unchanged for the GC retry. Some allocators return null for
+    // malloc(0), which must not be reported as an allocation failure.
+    uword length = blob.length() - from;
+    uint8* address = null;
+    if (length != 0) {
+      address = reinterpret_cast<uint8*>(malloc(length));
+      if (address == null) FAIL(MALLOC_FAILED);
+      memcpy(address, blob.address() + from, length);
+    }
+    socket->set_incoming(address, length);
   }
-  socket->set_incoming(address + from, length);
   return process->null_object();
 }
 
@@ -556,9 +535,16 @@ Object* MbedTlsResourceGroup::tls_socket_create(Process* process, const char* ho
   MbedTlsSocket* socket = _new MbedTlsSocket(this);
 
   if (socket == null) FAIL(MALLOC_FAILED);
-  proxy->set_external_address(socket);
 
-  mbedtls_ssl_set_hostname(&socket->ssl, hostname);
+  // Setting the hostname copies it and can fail (allocation, or a name that
+  // is too long). Ignoring that left a socket that verified the peer
+  // certificate against no name at all.
+  int ret = mbedtls_ssl_set_hostname(&socket->ssl, hostname);
+  if (ret != 0) {
+    delete socket;
+    return tls_error(null, process, ret);
+  }
+  proxy->set_external_address(socket);
   register_resource(socket);
   return proxy;
 }
@@ -580,16 +566,29 @@ PRIMITIVE(handshake) {
 // MbedTLS may need more data to be input (buffered) before it can return any
 // decrypted data.  In that case we return TLS_WANT_READ.
 // If the connection is closed, returns null.
+// Other MbedTLS errors are returned as their (negative) error code. Turning
+// the code into an error string allocates, and a primitive that fails to
+// allocate is retried after a GC. The retry must not repeat mbedtls_ssl_read,
+// which has already consumed the record, so the Toit side formats the error
+// with a separate call to the error primitive.
 PRIMITIVE(read)  {
   ARGS(MbedTlsSocket, socket);
 
-  // Process data and read available size, before allocating buffer.
-  if (mbedtls_ssl_read(&socket->ssl, null, 0) == MBEDTLS_ERR_SSL_WANT_READ) {
-    // Early return to avoid allocation when no data is available.
-    return Smi::from(TLS_WANT_READ);
+  // Process records before allocating the output buffer. A zero-length
+  // application record is legal (some peers send them as keep-alives or for
+  // CBC record splitting) and is not a closed connection, so keep processing
+  // the input we already have until data is available or it runs out.
+  int size;
+  while (true) {
+    int status = mbedtls_ssl_read(&socket->ssl, null, 0);
+    if (status == MBEDTLS_ERR_SSL_WANT_READ) return Smi::from(TLS_WANT_READ);
+    if (status == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return process->null_object();
+    if (status < 0) return Smi::from(status);
+    size = mbedtls_ssl_get_bytes_avail(&socket->ssl);
+    if (size != 0) break;
+    if (static_cast<uword>(socket->from()) == socket->incoming_length()) return Smi::from(TLS_WANT_READ);
   }
-  int size = mbedtls_ssl_get_bytes_avail(&socket->ssl);
-  if (size < 0 || size > ByteArray::PREFERRED_IO_BUFFER_SIZE) size = ByteArray::PREFERRED_IO_BUFFER_SIZE;
+  if (size > ByteArray::PREFERRED_IO_BUFFER_SIZE) size = ByteArray::PREFERRED_IO_BUFFER_SIZE;
 
   ByteArray* array = process->allocate_byte_array(size, /*force_external*/ true);
   if (array == null) FAIL(ALLOCATION_FAILED);
@@ -599,39 +598,37 @@ PRIMITIVE(read)  {
   } else if (read == MBEDTLS_ERR_SSL_WANT_READ) {
     return Smi::from(TLS_WANT_READ);
   } else if (read < 0) {
-    return tls_error(socket, process, read);
+    return Smi::from(read);
   }
 
   array->resize_external(process, read);
   return array;
 }
 
-// This is only used after the handshake.  It reads data that has been decrypted.
-// Normally returns a byte array.
-// MbedTLS may need more data to be input (buffered) before it can return any
-// decrypted data.  In that case we return TLS_WANT_READ, an integer.
-// If the connection is closed, returns null.
+// This is only used after the handshake.  It encrypts and buffers data for
+// the transport. Returns the number of bytes consumed, zero if the outgoing
+// buffer must be flushed first, or a negative MbedTLS error code (see the
+// comment on the read primitive for why the code is not formatted here).
 PRIMITIVE(write) {
   ARGS(MbedTlsSocket, socket, Blob, data, int, from, int, to)
 
   if (from < 0 || from > to || to > data.length()) FAIL(OUT_OF_RANGE);
 
   int wrote = mbedtls_ssl_write(&socket->ssl, data.address() + from, to - from);
-  if (wrote < 0) {
-    if (wrote == MBEDTLS_ERR_SSL_WANT_WRITE) {
-      wrote = 0;
-    } else {
-      return tls_error(socket, process, wrote);
-    }
-  }
+  if (wrote == MBEDTLS_ERR_SSL_WANT_WRITE) wrote = 0;
 
   return Smi::from(wrote);
 }
 
+// Queues a close_notify alert. Returns null when the alert has been written
+// to the outgoing buffer, TLS_WANT_WRITE if the buffer must be flushed and
+// the call repeated, or a negative MbedTLS error code.
 PRIMITIVE(close_write) {
   ARGS(MbedTlsSocket, socket);
 
-  mbedtls_ssl_close_notify(&socket->ssl);
+  int status = mbedtls_ssl_close_notify(&socket->ssl);
+  if (status == MBEDTLS_ERR_SSL_WANT_WRITE) return Smi::from(TLS_WANT_WRITE);
+  if (status < 0) return Smi::from(status);
 
   return process->null_object();
 }
@@ -827,7 +824,7 @@ static int toit_tls_recv(void* ctx, unsigned char * buf, size_t len) {
   auto socket = unvoid_cast<MbedTlsSocket*>(ctx);
 
   int from = socket->from();
-  size_t result = Utils::min(socket->incoming_length() - from, len);
+  size_t result = Utils::min<size_t>(socket->incoming_length() - from, len);
   if (result == 0) {
     return MBEDTLS_ERR_SSL_WANT_READ;
   }
@@ -856,7 +853,7 @@ PRIMITIVE(error) {
 
 bool MbedTlsSocket::init() {
   if (int ret = mbedtls_ssl_setup(&ssl, &conf_)) {
-    if (is_tls_malloc_failure(ret)) return false;
+    if (is_mbedtls_malloc_failure(ret)) return false;
     FATAL("mbedtls_ssl_setup returned %x", ret);
   }
 
@@ -965,7 +962,7 @@ PRIMITIVE(get_internals) {
     memcpy(ByteArray::Bytes(encode_key).address(), out_aes_context->buf + out_aes_context->rk_offset, key_len);
     memcpy(ByteArray::Bytes(decode_key).address(), in_aes_context->buf + in_aes_context->rk_offset, key_len);
 #endif
-#elif defined(TOIT_FREERTOS)
+#elif defined(TOIT_ESP32)
     if (out_aes_context->key_bytes != key_len ||
         in_aes_context->key_bytes != key_len) {
       return process->null_object();
@@ -1005,7 +1002,7 @@ PRIMITIVE(get_random) {
   return process->null_object();
 }
 
-#ifdef TOIT_FREERTOS
+#ifdef TOIT_EMBEDDED
 // On small platforms we disallow concurrent handshakes
 // to avoid running into memory issues.
 static const int HANDSHAKE_CONCURRENCY = 1;
@@ -1022,54 +1019,45 @@ typedef DoubleLinkedList<TlsHandshakeToken> TlsHandshakeTokenList;
 // a non-zero state. All zero state tokens are chained
 // together in a waiters list and get a non-zero state
 // one at a time as other tokens are released.
+//
+// Admission, the waiters list and the notification of the next waiter are
+// all protected by the TLS event-source mutex. Releasing a token used to
+// pick the next waiter under one lock and notify it under another; in
+// between, the waiter could be released (and deleted) by its own process,
+// so the notification touched a freed token and the admission count was
+// left one too high. Do not nest OS::tls_mutex() with this mutex; both
+// have lock level 1.
 class TlsHandshakeToken : public Resource, public TlsHandshakeTokenList::Element {
  public:
   TAG(TlsHandshakeToken);
   explicit TlsHandshakeToken(MbedTlsResourceGroup* group)
       : Resource(group) {
-    TlsHandshakeToken* token = acquire();
-    if (token) {
-      ASSERT(token == this);
+    Locker locker(group->event_source()->mutex());
+    if (count > 0) {
+      count--;
       set_state(1);
+    } else {
+      waiters.append(this);
     }
   }
 
   ~TlsHandshakeToken() {
-    TlsHandshakeToken* token = release();
-    if (token) {
-      ASSERT(token != this);
-      EventSource* source = token->resource_group()->event_source();
-      source->set_state(token, 1);
+    EventSource* source = resource_group()->event_source();
+    Locker locker(source->mutex());
+    if (waiters.is_linked(this)) {
+      waiters.unlink(this);
+    } else if (waiters.is_empty()) {
+      count++;
+    } else {
+      TlsHandshakeToken* token = waiters.remove_first();
+      ASSERT(token->resource_group()->event_source() == source);
+      source->set_state(locker, token, 1);
     }
   }
 
  private:
   static int count;
   static TlsHandshakeTokenList waiters;
-
-  TlsHandshakeToken* acquire() {
-    Locker locker(OS::tls_mutex());
-    if (count > 0) {
-      count--;
-      return this;
-    } else {
-      waiters.append(this);
-      return null;
-    }
-  }
-
-  TlsHandshakeToken* release() {
-    Locker locker(OS::tls_mutex());
-    if (waiters.is_linked(this)) {
-      waiters.unlink(this);
-      return null;
-    } else if (waiters.is_empty()) {
-      count++;
-      return null;
-    } else {
-      return waiters.remove_first();
-    }
-  }
 };
 
 int TlsHandshakeToken::count = HANDSHAKE_CONCURRENCY;
@@ -1084,20 +1072,23 @@ PRIMITIVE(token_acquire) {
   TlsHandshakeToken* token = _new TlsHandshakeToken(group);
   if (!token) FAIL(MALLOC_FAILED);
 
+  // Register the token with its group. A process that dies while waiting
+  // for admission otherwise leaks the token, and with it one of the
+  // HANDSHAKE_CONCURRENCY slots, permanently.
+  group->register_resource(token);
   proxy->set_external_address(token);
   return proxy;
 }
 
 PRIMITIVE(token_release) {
-  ARGS(ByteArray, proxy);
+  ARGS(TlsHandshakeToken, token);
 
-  TlsHandshakeToken* token = proxy->as_external<TlsHandshakeToken>();
   token->resource_group()->unregister_resource(token);
-  proxy->clear_external_address();
+  token_proxy->clear_external_address();
 
   return process->null_object();
 }
 
 } // namespace toit
 
-#endif // !defined(TOIT_FREERTOS) || CONFIG_TOIT_CRYPTO
+#endif // !defined(TOIT_EMBEDDED) || defined(CONFIG_TOIT_TLS)

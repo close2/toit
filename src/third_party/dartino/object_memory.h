@@ -69,7 +69,10 @@ class Chunk : public ChunkList::Element {
 
   uword compaction_top() { return compaction_top_; }
 
-  void set_compaction_top(uword top) { compaction_top_ = top; }
+  void set_compaction_top(uword top) {
+    ASSERT(start_ <= top && top <= end_);
+    compaction_top_ = top;
+  }
 
   // Returns the size of this chunk in bytes.
   uword size() const { return end_ - start_; }
@@ -140,7 +143,7 @@ class LivenessOracle {
 class Space : public LivenessOracle {
  public:
   static const uword DEFAULT_MINIMUM_CHUNK_SIZE = TOIT_PAGE_SIZE;
-#ifdef TOIT_FREERTOS
+#ifdef TOIT_EMBEDDED
   static const uword DEFAULT_MAXIMUM_CHUNK_SIZE = TOIT_PAGE_SIZE;
 #else
   static const uword DEFAULT_MAXIMUM_CHUNK_SIZE = 256 * KB;

@@ -59,6 +59,7 @@ class TypeDatabase {
   void check_top(uint8* bcp, Object* top) const;
   void check_return(uint8* bcp, Object* value) const;
   void check_method_entry(Method method, Object** sp) const;
+  void check_primitive(unsigned module, unsigned index, Object** arguments, Object* value, bool is_failure) const;
 
  private:
   Program* const program_;
@@ -71,7 +72,12 @@ class TypeDatabase {
   std::unordered_map<int, TypeSet> output_;
   std::unordered_map<int, TypeSet> returns_;
 
-  static std::unordered_map<Program*, TypeDatabase*> cache_;
+  // Compiler callers delete databases after use. The optional type-checking
+  // interpreter retains them in this process-lifetime cache instead.
+  struct Cache : std::unordered_map<Program*, TypeDatabase*> {
+    ~Cache();
+  };
+  static Cache cache_;
 
   TypeDatabase(Program* program, int words_per_type);
 

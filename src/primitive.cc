@@ -38,6 +38,10 @@ enum {
   primitives_[INDEX_##name] = name##_primitives_;
 
 const PrimitiveEntry* Primitive::primitives_[COUNT];
+const unsigned Primitive::primitive_counts_[COUNT] = {
+  MODULES(MODULE_PRIMITIVE_COUNT)
+};
+static_assert(Primitive::MODULE_COUNT == COUNT, "Inconsistent module count");
 
 MODULES(MODULE_PRIMITIVES_WEAK)
 void Primitive::set_up() {
@@ -62,8 +66,7 @@ Object* Primitive::allocate_large_integer(int64 value, Process* process) {
 }
 
 Object* Primitive::allocate_array(word length, Object* filler, Process* process) {
-  ASSERT(length <= Array::max_length_in_process());
-  if (length > Array::max_length_in_process()) return null;
+  if (length < 0 || length > Array::max_length_in_process()) FAIL(OUT_OF_RANGE);
   Object* result = length == 0 ? process->program()->empty_array() :process->object_heap()->allocate_array(length, filler);
   if (result != null) return result;
   return mark_as_error(process->program()->allocation_failed());
@@ -82,15 +85,17 @@ Object* Primitive::os_error(int error, Process* process, const char* operation) 
 #else
   char* error_text = strerror(error);
 #endif
+  char* message = null;
   if (operation != null) {
     const char* format = "Failed to %s: %s";
     auto length = strlen(format) + strlen(operation) + strlen(error_text) + 1;
-    char* message = static_cast<char*>(malloc(length));
+    message = static_cast<char*>(malloc(length));
     if (message == null) FAIL(MALLOC_FAILED);
     snprintf(message, length, format, operation, error_text);
     error_text = message;
   }
   String* result = process->allocate_string(error_text);
+  free(message);
   if (result == null) FAIL(ALLOCATION_FAILED);
   return Error::from(result);
 }

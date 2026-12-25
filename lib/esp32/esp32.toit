@@ -5,6 +5,8 @@
 import system.trace show send-trace-message
 import system.storage  // For toitdoc.
 
+import system.watchdog  // For toitdoc.
+
 /**
 ESP32 related functionality.
 */
@@ -99,9 +101,15 @@ WAKEUP-GPIO ::= 7
 /** Wakeup caused by UART (light sleep only). */
 WAKEUP-UART ::= 8
 
+/** The shortest duration supported by $deep-sleep. */
+DEEP-SLEEP-MIN-DURATION ::= Duration --ms=50
+
 /**
 Enters deep sleep for the specified duration (up to 24h) and does not return.
-Exiting deep sleep causes the ESP32 to start over from main.
+  Exiting deep sleep causes the ESP32 to start over from main.
+
+Durations shorter than $DEEP-SLEEP-MIN-DURATION are increased to that
+  duration. Use $reset instead when no sleep is intended.
 
 If you need to deep sleep for longer than 24h, you can chain multiple
   deep sleeps.
@@ -112,6 +120,15 @@ If the ESP32 wakes up due to the $duration expiring, then
 */
 deep-sleep duration/Duration -> none:
   __deep-sleep__ duration.in-ms
+
+/**
+Resets the ESP32 and does not return.
+
+After restarting, $reset-reason is $RESET-SOFTWARE and $wakeup-cause is
+  $WAKEUP-UNDEFINED.
+*/
+reset -> none:
+  __reset__
 
 /**
 One of the RESET-* enum values (such as $RESET-POWER-ON) that
@@ -269,6 +286,8 @@ If there is an interval of $ms milliseconds between calls to $watchdog-reset,
   the ESP32 will reset.
 
 Use $watchdog-deinit to disable the watchdog timer.
+
+Deprecated. Use $watchdog.start instead.
 */
 watchdog-init --ms/int -> none:
   #primitive.esp32.watchdog-init
@@ -277,12 +296,16 @@ watchdog-init --ms/int -> none:
 Resets the watchdog timer.
 
 See $watchdog-init.
+
+Deprecated. Use $watchdog.feed instead.
 */
 watchdog-reset -> none:
   #primitive.esp32.watchdog-reset
 
 /**
 Disables the watchdog timer.
+
+Deprecated. Use $watchdog.stop instead.
 */
 watchdog-deinit -> none:
   #primitive.esp32.watchdog-deinit
@@ -385,4 +408,3 @@ pm-lock-acquire_ resource/ByteArray:
 
 pm-lock-release_ resource/ByteArray:
   #primitive.esp32.pm-lock-release
-

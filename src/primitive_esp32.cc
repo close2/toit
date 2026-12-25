@@ -22,6 +22,7 @@
 #include "os.h"
 #include "primitive.h"
 #include "process.h"
+#include "watchdog.h"
 #include "scheduler.h"
 #include "sha1.h"
 #include "sha.h"
@@ -167,6 +168,21 @@ PRIMITIVE(ota_write) {
     FAIL(OUT_OF_BOUNDS);
   }
 
+  // Validate the write before the identical-page optimization below can
+  // advance ota_written. The last OTA write is the only one that is allowed
+  // to not be divisible by 16.
+  if (ota_written != Utils::round_up(ota_written, FLASH_SEGMENT_SIZE)) {
+    ESP_LOGE("Toit", "More OTA was written after last block");
+    FAIL(OUT_OF_BOUNDS);
+  }
+
+  // Written as a subtraction so the check cannot overflow.
+  if (ota_size > 0 && (ota_written > ota_size || bytes.length() > ota_size - ota_written)) {
+    ESP_LOGE("Toit", "OTA write overflows predetermined size (%d + %d > %d)",
+        ota_written, bytes.length(), ota_size);
+    FAIL(OUT_OF_BOUNDS);
+  }
+
   if (bytes.length() == FLASH_PAGE_SIZE && ota_written == Utils::round_up(ota_written, FLASH_PAGE_SIZE)) {
     // Common case - we are page aligned and asked to write one page.
     // We optimize for the case where this page is already what we want.
@@ -184,19 +200,6 @@ PRIMITIVE(ota_write) {
       ota_written += FLASH_PAGE_SIZE;
       return Smi::from(ota_written);
     }
-  }
-
-  // The last OTA is the only one that is allowed to not be divisible
-  // by 16.
-  if (ota_written != Utils::round_up(ota_written, FLASH_SEGMENT_SIZE)) {
-    ESP_LOGE("Toit", "More OTA was written after last block");
-    FAIL(OUT_OF_BOUNDS);
-  }
-
-  if (ota_size > 0 && (ota_written + bytes.length() > ota_size)) {
-    ESP_LOGE("Toit", "OTA write overflows predetermined size (%d + %d > %d)",
-        ota_written, bytes.length(), ota_size);
-    FAIL(OUT_OF_BOUNDS);
   }
 
   uword to_write = Utils::round_down(bytes.length(), FLASH_SEGMENT_SIZE);
@@ -237,15 +240,6 @@ PRIMITIVE(ota_end) {
   ARGS(int, size, Object, expected);
   esp_err_t err = ESP_OK;
 
-  const int BLOCK = 1024;
-  AllocationManager allocation(process);
-  uint8* buffer = allocation.alloc(BLOCK);
-  if (buffer == null) FAIL(ALLOCATION_FAILED);
-
-  Sha* sha256 = _new Sha(null, 256);
-  if (sha256 == null) FAIL(ALLOCATION_FAILED);
-  DeferDelete<Sha> d(sha256);
-
   if (size != 0) {
     if (ota_partition == null) {
       ESP_LOGE("Toit", "Cannot end OTA session before starting it");
@@ -266,6 +260,9 @@ PRIMITIVE(ota_end) {
     esp_image_metadata_t image_metadata;
 
     err = esp_image_verify(ESP_IMAGE_VERIFY, &partition_position, &image_metadata);
+    // Verification is read-only. Keep the completed upload so the primitive
+    // can be retried after a GC.
+    if (err == ESP_ERR_NO_MEM) FAIL(MALLOC_FAILED);
     if (err != ESP_OK) {
       ESP_LOGE("Toit", "esp_image_verify failed (%s)!", esp_err_to_name(err));
       ota_partition = null;
@@ -278,14 +275,23 @@ PRIMITIVE(ota_end) {
     Blob checksum_bytes;
     if (expected->byte_content(process->program(), &checksum_bytes, STRINGS_OR_BYTE_ARRAYS)) {
       if (checksum_bytes.length() != Sha::HASH_LENGTH_256) FAIL(INVALID_ARGUMENT);
+      // Only a commit with a checksum needs the read buffer and the hash
+      // state. Aborts and checksum-less commits should not fail on them.
+      const int BLOCK = 1024;
+      AllocationManager allocation(process);
+      uint8* buffer = allocation.alloc(BLOCK);
+      if (buffer == null) FAIL(ALLOCATION_FAILED);
+      Sha* sha256 = _new Sha(null, 256);
+      if (sha256 == null) FAIL(ALLOCATION_FAILED);
+      DeferDelete<Sha> d(sha256);
       for (int i = 0; i < size; i += BLOCK) {
         int chunk = Utils::min(BLOCK, size - i);
         err = esp_partition_read(ota_partition, i, buffer, chunk);
         if (err != ESP_OK) FAIL(OUT_OF_BOUNDS);
-        sha256->add(buffer, chunk);
+        if (int error = sha256->add(buffer, chunk)) return Sha::error(process, error);
       }
       uint8 calculated[Sha::HASH_LENGTH_256];
-      sha256->get(calculated);
+      if (int error = sha256->get(calculated)) return Sha::error(process, error);
       int diff = 0;
       for (int i = 0; i < Sha::HASH_LENGTH_256; i++) {
         diff |= calculated[i] ^ checksum_bytes.address()[i];
@@ -298,6 +304,8 @@ PRIMITIVE(ota_end) {
     }
 
     err = esp_ota_set_boot_partition(ota_partition);
+    // IDF verifies the image again before updating the boot selection.
+    if (err == ESP_ERR_NO_MEM) FAIL(MALLOC_FAILED);
   }
 
   ota_partition = null;
@@ -320,9 +328,16 @@ static bool is_validation_pending() {
 }
 
 PRIMITIVE(ota_state) {
+  ARGS(int, mask);
   int state = 0;
-  if (esp_ota_check_rollback_is_possible()) state |= OTA_STATE_ROLLBACK_POSSIBLE;
-  if (is_validation_pending()) state |= OTA_STATE_VALIDATION_PENDING;
+  // Checking for a possible rollback verifies the complete image in the other
+  // OTA partition (~0.5s for 2MB on an ESP32), so only do it when asked.
+  if ((mask & OTA_STATE_ROLLBACK_POSSIBLE) != 0 && esp_ota_check_rollback_is_possible()) {
+    state |= OTA_STATE_ROLLBACK_POSSIBLE;
+  }
+  if ((mask & OTA_STATE_VALIDATION_PENDING) != 0 && is_validation_pending()) {
+    state |= OTA_STATE_VALIDATION_PENDING;
+  }
   return Smi::from(state);
 }
 
@@ -353,7 +368,13 @@ PRIMITIVE(total_deep_sleep_time) {
 PRIMITIVE(enable_external_wakeup) {
 #if SOC_PM_SUPPORT_EXT1_WAKEUP
   ARGS(int64, pin_mask, bool, on_any_high);
-  esp_err_t err = esp_sleep_enable_ext1_wakeup(pin_mask, on_any_high ? ESP_EXT1_WAKEUP_ANY_HIGH : ESP_EXT1_WAKEUP_ALL_LOW);
+#if CONFIG_IDF_TARGET_ESP32
+  esp_sleep_ext1_wakeup_mode_t low_mode = ESP_EXT1_WAKEUP_ALL_LOW;
+#else
+  // Newer chips only support "any low" (same enum value as ESP32's "all low").
+  esp_sleep_ext1_wakeup_mode_t low_mode = ESP_EXT1_WAKEUP_ANY_LOW;
+#endif
+  esp_err_t err = esp_sleep_enable_ext1_wakeup(pin_mask, on_any_high ? ESP_EXT1_WAKEUP_ANY_HIGH : low_mode);
   if (err != ESP_OK) {
     ESP_LOGE("Toit", "Failed: sleep_enable_ext1_wakeup");
     FAIL(ERROR);
@@ -569,19 +590,34 @@ PRIMITIVE(memory_page_report) {
   return result;
 }
 
-PRIMITIVE(watchdog_init) {
-  ARGS(uint32, ms);
-
-  int watchdog = watchdog_timers.any();
-  if (watchdog == kInvalidWatchdogTimer) FAIL(ALREADY_IN_USE);
-
+static Object* watchdog_start(Process* process, uint32_t timeout_ms,
+                              bool allow_rearm) {
+  // The watchdog is process-global. Keep its pool state and the IDF task
+  // watchdog state in one critical section so concurrent containers cannot
+  // reconfigure while another one is stopping it.
+  Locker locker(OS::global_mutex());
   esp_task_wdt_config_t config = {
-    .timeout_ms = ms,
+    .timeout_ms = static_cast<uint32_t>(timeout_ms),
     .idle_core_mask = 0,
     .trigger_panic = true,
   };
+
+  if (watchdog_timers.is_taken(locker, kWatchdogSingletonId)) {
+    if (!allow_rearm) FAIL(ALREADY_IN_USE);
+    esp_err_t err = esp_task_wdt_reconfigure(&config);
+    if (err != ESP_OK) return Primitive::os_error(err, process);
+    SystemEventSource::instance()->run([&]() {
+      err = esp_task_wdt_reset();
+    });
+    if (err != ESP_OK) return Primitive::os_error(err, process);
+    return process->null_object();
+  }
+
+  int watchdog = watchdog_timers.any(locker);
+  if (watchdog == kInvalidWatchdogTimer) FAIL(ALREADY_IN_USE);
   esp_err_t err = esp_task_wdt_init(&config);
   if (err != ESP_OK) {
+    watchdog_timers.put(locker, kWatchdogSingletonId);
     return Primitive::os_error(err, process);
   }
 
@@ -589,12 +625,20 @@ PRIMITIVE(watchdog_init) {
     err = esp_task_wdt_add(null);  // Add the SystemEventSource thread.
   });
   if (err != ESP_OK) {
+    if (esp_task_wdt_deinit() == ESP_OK) {
+      watchdog_timers.put(locker, kWatchdogSingletonId);
+    }
     return Primitive::os_error(err, process);
   }
   return process->null_object();
 }
 
-PRIMITIVE(watchdog_reset) {
+static Object* watchdog_feed(Process* process, bool stopped_is_noop) {
+  Locker locker(OS::global_mutex());
+  if (stopped_is_noop &&
+      !watchdog_timers.is_taken(locker, kWatchdogSingletonId)) {
+    return process->null_object();
+  }
   esp_err_t err;
   SystemEventSource::instance()->run([&]() {
     err = esp_task_wdt_reset();
@@ -605,7 +649,12 @@ PRIMITIVE(watchdog_reset) {
   return process->null_object();
 }
 
-PRIMITIVE(watchdog_deinit) {
+static Object* watchdog_stop(Process* process, bool stopped_is_noop) {
+  Locker locker(OS::global_mutex());
+  if (stopped_is_noop &&
+      !watchdog_timers.is_taken(locker, kWatchdogSingletonId)) {
+    return process->null_object();
+  }
   esp_err_t err;
   SystemEventSource::instance()->run([&]() {
     err = esp_task_wdt_delete(null);  // Remove the SystemEventSource thread.
@@ -617,8 +666,34 @@ PRIMITIVE(watchdog_deinit) {
   if (err != ESP_OK) {
     return Primitive::os_error(err, process);
   }
-  watchdog_timers.put(kWatchdogSingletonId);
+  watchdog_timers.put(locker, kWatchdogSingletonId);
   return process->null_object();
+}
+
+Object* platform_watchdog_start(Process* process, int timeout_ms) {
+  if (timeout_ms <= 0) FAIL(INVALID_ARGUMENT);
+  return watchdog_start(process, static_cast<uint32_t>(timeout_ms), true);
+}
+
+Object* platform_watchdog_feed(Process* process) {
+  return watchdog_feed(process, true);
+}
+
+Object* platform_watchdog_stop(Process* process) {
+  return watchdog_stop(process, true);
+}
+
+PRIMITIVE(watchdog_init) {
+  ARGS(uint32, timeout_ms);
+  return watchdog_start(process, timeout_ms, false);
+}
+
+PRIMITIVE(watchdog_reset) {
+  return watchdog_feed(process, false);
+}
+
+PRIMITIVE(watchdog_deinit) {
+  return watchdog_stop(process, false);
 }
 
 PRIMITIVE(pin_hold_enable) {
@@ -771,4 +846,4 @@ PRIMITIVE(pm_locks_dump) {
 
 } // namespace toit
 
-#endif // TOIT_FREERTOS
+#endif // TOIT_ESP32

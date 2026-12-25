@@ -6,6 +6,13 @@ import gpio
 import io
 import serial
 import monitor
+import system
+
+/** Default maximum transaction size for an SPI target. */
+DEFAULT-TARGET-MAX-TRANSFER-SIZE ::= 4_092
+
+/** Maximum transaction size for an SPI target without DMA. */
+TARGET-NON-DMA-MAX-TRANSFER-SIZE ::= 64
 
 /**
 SPI is a serial communication bus able to address multiple devices along a main
@@ -56,6 +63,430 @@ main:
 */
 
 /**
+An ESP32 SPI target that handles one transaction at a time with a controller.
+
+The $transfer method arms the peripheral before suspending the calling Toit
+  task.
+
+SPI does not define a standard register protocol. Protocols that interpret the
+  first received bytes as commands or addresses should be built on top of this
+  transaction API.
+
+The ordinary ESP32 SPI target peripheral does not provide progress watermarks
+  within one transaction. Large continuously clocked streams therefore need a
+  separate chunked protocol in which the controller pauses between chunks or
+  observes a ready signal.
+*/
+class Target:
+  static READY-STATE_ ::= 1 << 0
+  static DONE-STATE_ ::= 1 << 1
+
+  resource_ := ?
+  state_ := null
+  mutex_/monitor.Mutex ::= monitor.Mutex
+  close-mutex_/monitor.Mutex ::= monitor.Mutex
+  max-transfer-size/int ::= ?
+  transfer-in-flight_/bool := false
+  closing_/bool := false
+  when-armed-task_/Task? := null
+
+  /**
+  Constructs an SPI target.
+
+  The $clock and $cs GPIOs are required. At least one of $mosi and $miso must
+    be provided; pass null for an unused data direction. All pins are reserved
+    until $close is called.
+
+  $mode selects clock polarity and phase in the range 0 through 3.
+  $transmit-lsb-first and $receive-lsb-first independently select the bit order
+    used on MISO and MOSI, respectively.
+
+  With $dma enabled, transactions use preallocated DMA-capable buffers and can
+    be as large as $max-transfer-size. Without DMA, the ESP32 peripheral limits
+    transactions to $TARGET-NON-DMA-MAX-TRANSFER-SIZE bytes.
+
+  On the classic ESP32, target DMA cannot reliably receive and transmit at the
+    same time. DMA reception is also unavailable in modes 1 and 3. Use
+    non-DMA transactions of at most $TARGET-NON-DMA-MAX-TRANSFER-SIZE bytes,
+    or configure only one data direction. These restrictions do not apply to
+    newer ESP32 variants.
+
+  Classic ESP32 target DMA commits received MOSI data in complete four-byte
+    words. If the controller ends a transaction at another byte boundary, the
+    trailing one to three bytes are discarded and are not returned by
+    $transfer.
+  */
+  constructor
+      --mosi/int?=null
+      --miso/int?=null
+      --clock/int
+      --cs/int
+      --mode/int=0
+      --transmit-lsb-first/bool=false
+      --receive-lsb-first/bool=false
+      --.max-transfer-size/int=DEFAULT-TARGET-MAX-TRANSFER-SIZE
+      --dma/bool=true:
+    if not 0 <= mode <= 3: throw "INVALID_ARGUMENT"
+    if not mosi and not miso: throw "INVALID_ARGUMENT"
+    if max-transfer-size <= 0: throw "INVALID_ARGUMENT"
+    if not dma and max-transfer-size > TARGET-NON-DMA-MAX-TRANSFER-SIZE:
+      throw "INVALID_ARGUMENT"
+    if dma
+        and mosi
+        and system.architecture == system.ARCHITECTURE-ESP32:
+      if miso or (mode & 1) != 0: throw "INVALID_ARGUMENT"
+
+    resource := spi-target-create_
+        spi-target-resource-group_
+        (mosi or -1)
+        (miso or -1)
+        clock
+        cs
+        mode
+        transmit-lsb-first
+        receive-lsb-first
+        max-transfer-size
+        dma
+    resource_ = resource
+    state/monitor.ResourceState_? := null
+    initialized := false
+    try:
+      state = monitor.ResourceState_ spi-target-resource-group_ resource
+      state_ = state
+      add-finalizer this:: finalize_
+      initialized = true
+    finally:
+      if not initialized:
+        critical-do --no-respect-deadline:
+          if state: state.dispose
+          spi-target-close_ spi-target-resource-group_ resource
+          resource_ = null
+
+  /**
+  Arms and waits for one full-duplex SPI transaction.
+
+  Up to $receive-size bytes received on MOSI are returned. If the controller
+    deasserts CS before clocking all requested bytes, the returned array is
+    correspondingly shorter. The target sends $transmit on MISO and uses
+    $fill-byte for any remaining clocks. The maximum of the transmit and
+    receive sizes is the maximum number of bytes accepted for this transaction.
+
+  If the task is interrupted or reaches its deadline after the peripheral is
+    armed, the transaction is aborted and its native buffers are released
+    before the exception is propagated.
+  */
+  transfer transmit/ByteArray=#[ ] -> ByteArray
+      --receive-size/int=transmit.size
+      --fill-byte/int=0xff:
+    return transfer transmit
+        --receive-size=receive-size
+        --fill-byte=fill-byte
+        --when-armed=: null
+
+  /**
+  Variant of $(transfer transmit) that calls $when-armed once the peripheral
+    is armed.
+
+  The $when-armed block runs before this method starts waiting for the
+    controller. It can assert an application-level ready signal to tell the
+    controller that it may start generating clocks. It must not call $close or
+    recursively call $transfer; doing so throws `INVALID_STATE`.
+  */
+  transfer transmit/ByteArray=#[ ] -> ByteArray
+      --receive-size/int=transmit.size
+      --fill-byte/int=0xff
+      [--when-armed]:
+    if receive-size < 0: throw "OUT_OF_RANGE"
+    if not 0 <= fill-byte <= 0xff: throw "OUT_OF_RANGE"
+    transfer-size := transmit.size > receive-size ? transmit.size : receive-size
+    if not 0 < transfer-size <= max-transfer-size: throw "OUT_OF_RANGE"
+    if identical Task.current when-armed-task_: throw "INVALID_STATE"
+
+    return mutex_.do:
+      if not resource_ or closing_: throw "CLOSED"
+      if transfer-in-flight_: throw "INVALID_STATE"
+
+      // Allocate the result buffer before starting the asynchronous native
+      // transaction. Cleanup needs this buffer even if later Toit code throws.
+      receive-buffer := ByteArray receive-size
+
+      transfer-in-flight_ = true
+      started := false
+      finished := false
+      try:
+        critical-do --no-respect-deadline:
+          state_.clear-state READY-STATE_ | DONE-STATE_
+          spi-target-transfer-start_ resource_ transmit receive-size fill-byte
+          started = true
+        // The abort API operates on the mounted transaction. Mounting is
+        // bounded and does not depend on controller clocks.
+        critical-do --no-respect-deadline:
+          state_.wait-for-state READY-STATE_
+        when-armed-task_ = Task.current
+        try:
+          when-armed.call
+        finally:
+          when-armed-task_ = null
+        state_.wait-for-state DONE-STATE_
+        if closing_: throw "CLOSED"
+        size := 0
+        critical-do --no-respect-deadline:
+          size = spi-target-transfer-finish_ resource_ receive-buffer false
+          finished = true
+          transfer-in-flight_ = false
+        return receive-buffer.copy 0 size
+      finally:
+        if not finished:
+          critical-do --no-respect-deadline:
+            if started:
+              // If natural completion won the race, abort returns false only
+              // after its callback has finished. In either case, waiting for
+              // DONE also drains a callback event that has not yet reached
+              // ResourceState_.
+              spi-target-transfer-finish_ resource_ receive-buffer true
+              state_.wait-for-state DONE-STATE_
+              spi-target-transfer-finish_ resource_ receive-buffer false
+              state_.clear-state READY-STATE_ | DONE-STATE_
+            transfer-in-flight_ = false
+
+  /**
+  Closes the target and releases its peripheral, pins, and native buffers.
+
+  A transfer running in another task is aborted and throws `CLOSED`. Calling
+    this method from that transfer's `when-armed` block is invalid.
+  */
+  close -> none:
+    close-mutex_.do:
+      if not resource_: return
+      if identical Task.current when-armed-task_: throw "INVALID_STATE"
+      closing_ = true
+      if transfer-in-flight_:
+        critical-do --no-respect-deadline:
+          // The descriptor is mounted before READY is reported. Waiting here
+          // also wakes a transfer that has not yet left its READY wait.
+          state_.wait-for-state READY-STATE_
+          spi-target-transfer-finish_ resource_ #[ ] true
+          state_.wait-for-state DONE-STATE_
+      mutex_.do:
+        critical-do --no-respect-deadline:
+          state_.dispose
+          spi-target-close_ spi-target-resource-group_ resource_
+          resource_ = null
+          remove-finalizer this
+
+  finalize_ -> none:
+    close
+
+/**
+An ESP32 SPI target that remains armed using native response and receive buffers.
+
+Unlike $Target, this class does not wait for a Toit task to prepare each
+  transaction. The peripheral is armed before the constructor returns and is
+  re-armed from its completion callback. Received buffers are rotated instead
+  of copied in that callback, so re-arming does not depend on the transaction
+  size or on Toit task scheduling. This is useful for protocols whose
+  controller cannot observe a separate ready signal. As with any ESP32 SPI
+  target, the controller must still leave CS inactive long enough for the
+  completion interrupt to re-arm the peripheral; a zero-width CS-inactive
+  interval is not supported.
+
+SPI does not define a register-address protocol. The response is therefore a
+  plain byte buffer: each controller transaction starts at offset zero. Toit
+  code can update that buffer using indexing, $read, and $write. Individual
+  bytes are atomic, but a controller transaction concurrent with an update may
+  observe the response one byte at a time.
+
+Complete MOSI transactions are copied into a bounded native queue. This is not
+  a streaming API: the controller must release CS at each buffer boundary.
+
+On the classic ESP32 with DMA enabled, only complete four-byte words received
+  on MOSI are queued. A trailing one to three bytes are discarded, matching
+  the ESP-IDF target DMA restriction.
+
+On configurations where ESP-IDF copies the response into hardware registers
+  while arming, a response update can be too late for the next transaction. An
+  update is guaranteed to be visible in the transaction after the next
+  completed transaction, and can be visible sooner.
+
+On the classic ESP32, SPI target interrupts are not placed in IRAM in the Toit
+  firmware configuration. The target therefore cannot re-arm while flash
+  operations disable the instruction cache. Controllers that may communicate
+  during flash erase or write must use a separate ready signal or a newer ESP32
+  variant.
+*/
+class BufferTarget:
+  static RECEIVED-STATE_ ::= 1 << 2
+  static STOPPED-STATE_ ::= 1 << 3
+  static ARMED-STATE_ ::= 1 << 4
+
+  resource_ := ?
+  state_ := null
+  close-mutex_/monitor.Mutex ::= monitor.Mutex
+  receive-mutex_/monitor.Mutex ::= monitor.Mutex
+  size/int ::= ?
+  can-receive_/bool ::= ?
+  can-transmit_/bool ::= ?
+
+  /**
+  Constructs an autonomous buffer-backed SPI target.
+
+  $buffer-size is the maximum size of one controller transaction and must not
+    exceed $DEFAULT-TARGET-MAX-TRANSFER-SIZE. $transmit is copied to the start
+    of the native response buffer; remaining bytes are initialized to
+    $fill-byte.
+
+  $receive-queue-depth is the number of complete MOSI transactions retained
+    until $receive consumes them. Further transactions are still answered and
+    re-arm the peripheral, but their received data is discarded and counted by
+    $dropped-receive-count.
+
+  Pin, mode, bit-order, DMA, and classic ESP32 restrictions are the same as for
+    $Target.
+  */
+  constructor
+      transmit/ByteArray=#[ ]
+      --mosi/int?=null
+      --miso/int?=null
+      --clock/int
+      --cs/int
+      --mode/int=0
+      --transmit-lsb-first/bool=false
+      --receive-lsb-first/bool=false
+      --buffer-size/int=TARGET-NON-DMA-MAX-TRANSFER-SIZE
+      --receive-queue-depth/int=4
+      --fill-byte/int=0xff
+      --dma/bool=true:
+    if not 0 <= mode <= 3: throw "INVALID_ARGUMENT"
+    if not mosi and not miso: throw "INVALID_ARGUMENT"
+    if buffer-size <= 0 or buffer-size > DEFAULT-TARGET-MAX-TRANSFER-SIZE:
+      throw "INVALID_ARGUMENT"
+    if transmit.size > buffer-size: throw "INVALID_ARGUMENT"
+    if receive-queue-depth <= 0: throw "INVALID_ARGUMENT"
+    if not 0 <= fill-byte <= 0xff: throw "OUT_OF_RANGE"
+    if not dma and buffer-size > TARGET-NON-DMA-MAX-TRANSFER-SIZE:
+      throw "INVALID_ARGUMENT"
+    if dma
+        and mosi
+        and system.architecture == system.ARCHITECTURE-ESP32:
+      if miso or (mode & 1) != 0: throw "INVALID_ARGUMENT"
+
+    response := ByteArray buffer-size
+    response.fill fill-byte
+    response.replace 0 transmit
+
+    size = buffer-size
+    can-receive_ = mosi != null
+    can-transmit_ = miso != null
+    resource := spi-buffer-target-create_
+        spi-target-resource-group_
+        (mosi or -1)
+        (miso or -1)
+        clock
+        cs
+        mode
+        transmit-lsb-first
+        receive-lsb-first
+        receive-queue-depth
+        response
+        dma
+    resource_ = resource
+    state/monitor.ResourceState_? := null
+    finalizer-added := false
+    initialized := false
+    try:
+      state = monitor.ResourceState_ spi-target-resource-group_ resource
+      state_ = state
+      add-finalizer this:: close
+      finalizer-added = true
+      spi-buffer-target-arm_ resource
+      critical-do --no-respect-deadline:
+        state.wait-for-state ARMED-STATE_
+      initialized = true
+    finally:
+      if not initialized:
+        critical-do --no-respect-deadline:
+          if state: state.dispose
+          spi-buffer-target-close_ spi-target-resource-group_ resource false
+          resource_ = null
+          if finalizer-added: remove-finalizer this
+
+  /** Returns the response byte stored at $index. */
+  operator [] index/int -> int:
+    if not resource_: throw "CLOSED"
+    if not can-transmit_: throw "INVALID_STATE"
+    return spi-buffer-target-get_ resource_ index
+
+  /**
+  Stores $value in the response buffer and returns it.
+
+  See the class documentation for when the update becomes visible on MISO.
+  */
+  operator []= index/int value/int -> int:
+    if not resource_: throw "CLOSED"
+    if not can-transmit_: throw "INVALID_STATE"
+    return spi-buffer-target-set_ resource_ index value
+
+  /** Returns $count response bytes starting at $index. */
+  read index/int count/int -> ByteArray:
+    if not resource_: throw "CLOSED"
+    if not can-transmit_: throw "INVALID_STATE"
+    if count < 0: throw "OUT_OF_BOUNDS"
+    result := ByteArray count
+    spi-buffer-target-read_ resource_ index result
+    return result
+
+  /**
+  Writes $bytes into the response buffer starting at $index.
+
+  See the class documentation for when the update becomes visible on MISO.
+  */
+  write index/int bytes/ByteArray -> none:
+    if not resource_: throw "CLOSED"
+    if not can-transmit_: throw "INVALID_STATE"
+    spi-buffer-target-write_ resource_ index bytes
+
+  /**
+  Waits for and returns the next complete MOSI transaction.
+
+  If the controller released CS before $size bytes, the returned array is
+    correspondingly shorter.
+  */
+  receive -> ByteArray:
+    if not can-receive_: throw "INVALID_STATE"
+    result := ByteArray size
+    return receive-mutex_.do:
+      while true:
+        if not resource_: throw "CLOSED"
+        received := spi-buffer-target-receive_ resource_ result
+        if received >= 0:
+          return received == result.size ? result : result.copy 0 received
+
+        state_.clear-state RECEIVED-STATE_
+        // Close the race between finding the queue empty and clearing the
+        // state bit. A callback after this second check wakes the wait below.
+        received = spi-buffer-target-receive_ resource_ result
+        if received >= 0:
+          return received == result.size ? result : result.copy 0 received
+        state_.wait-for-state RECEIVED-STATE_
+
+  /** Number of complete MOSI transactions discarded because the queue was full. */
+  dropped-receive-count -> int:
+    if not resource_: throw "CLOSED"
+    return spi-buffer-target-dropped-receive-count_ resource_
+
+  /** Stops the target and releases its peripheral, pins, and native buffers. */
+  close -> none:
+    close-mutex_.do:
+      if not resource_: return
+      critical-do --no-respect-deadline:
+        wait-for-callback := spi-buffer-target-close_ spi-target-resource-group_ resource_ true
+        if wait-for-callback: state_.wait-for-state STOPPED-STATE_
+        state_.dispose
+        spi-buffer-target-close_ spi-target-resource-group_ resource_ false
+        resource_ = null
+        remove-finalizer this
+
+/**
 Bus for communicating using SPI.
 
 An SPI bus is constructed with 3 main wires for data transmission and a clock.
@@ -63,15 +494,25 @@ Each device on the bus is enabled with its own chip-select pin. See $Bus.device.
 */
 class Bus:
   spi_ := ?
+  devices_ := []
+  closing_/bool := false
+  reservation-active_/bool := false
+  reservation-owner_/Task? := null
+  reserved-device_ := null
   /**
-  Mutex to serialize reservation attempts of multiple devices.
-  See $Device.with-reserved-bus.
+  Serializes controller transfers, reservations, and resource changes.
 
-  When trying to acquire the bus, the ESP-IDF currently (as of 2022-07-19) does not allow to set a timeout.
-    This means that the program would be stuck in the primitive. We thus use this mutex to avoid that
-    situation.
+  A reservation holds this monitor across the caller's block. Transfers by
+    its owner use the already-held lock; other tasks wait without entering the
+    native driver. Each bus therefore needs only one active native operation.
   */
   reservation-mutex_/monitor.Mutex ::= monitor.Mutex
+
+  perform-transfer_ device [block]:
+    if identical reservation-owner_ Task.current:
+      if not identical reserved-device_ device: throw "INVALID_STATE"
+      return block.call
+    return reservation-mutex_.do block
 
   /**
   Constructs a new SPI bus using the given $mosi, $miso, and $clock pins.
@@ -96,7 +537,17 @@ class Bus:
 
   /** Closes this SPI bus and frees the associated resources. */
   close:
-    spi-close_ spi_
+    if reservation-active_: throw "INVALID_STATE"
+    reservation-mutex_.do:
+      if not spi_: return
+      closing_ = true
+      // Closing a device removes it from this bounded list. Avoid allocating a
+      // snapshot here: close must remain usable when the heap is exhausted.
+      while not devices_.is-empty:
+        devices_.last.close-under-reservation_
+      critical-do --no-respect-deadline:
+        spi-close_ spi_
+        spi_ = null
 
   /**
   Configures a device on this SPI bus.
@@ -128,6 +579,20 @@ class Bus:
 
   Passing a $gpio.Pin as $cs or $dc is deprecated; provide the integer GPIO
     number instead. The $gpio.Pin form will be removed in a future release.
+
+  $cs-setup-cycles requests that CS be active for the given number of SPI clock
+    cycles before the first clock edge. ESP-IDF only supports this option for
+    half-duplex transactions, except for a limited one-cycle case on the
+    classic ESP32. $cs-hold-cycles keeps CS active after the last clock edge.
+    Setup must be between 0 and 16. Hold must be between 0 and 16, except on the
+    classic ESP32 where the maximum is 15.
+
+  On ESP32, a bus configured with only one of `mosi` and `miso` registers its
+    devices as half-duplex. A bus with both data pins remains full-duplex.
+
+  The bus retains the returned device until either the device or the bus is
+    explicitly closed. Dropping the last application reference does not free a
+    device slot while its bus remains open.
   */
   // __TYPE-MIGRATION__ cs: gpio.Pin. Deprecated. Provide an integer instead.
   // __TYPE-MIGRATION__ cs: int?
@@ -140,16 +605,39 @@ class Bus:
       --mode/int=0
       --command-bits/int=0
       --address-bits/int=0
+      --cs-setup-cycles/int=0
+      --cs-hold-cycles/int=0
       -> Device:
+    if identical reservation-owner_ Task.current: throw "INVALID_STATE"
     if mode < 0 or mode > 3: throw "Argument Error"
+    if not 0 <= cs-setup-cycles <= 16: throw "OUT_OF_RANGE"
+    if not 0 <= cs-hold-cycles <= 16: throw "OUT_OF_RANGE"
+    if system.architecture == system.ARCHITECTURE-ESP32 and cs-hold-cycles == 16:
+      throw "OUT_OF_RANGE"
     cs-num := gpio.to-pin-num_ cs
     dc-num := gpio.to-pin-num_ dc
     // For a deprecated gpio.Pin the dc pin is configured here; for the new
     // integer API the primitive configures it as output.
     if dc is gpio.Pin: dc.configure --output
 
-    d := spi-device_ spi_ cs-num dc-num command-bits address-bits frequency mode
-    return Device_.init_ this d
+    return reservation-mutex_.do:
+      if not spi_ or closing_: throw "CLOSED"
+      d := spi-device_ spi_ cs-num dc-num command-bits address-bits frequency mode cs-setup-cycles cs-hold-cycles
+      result/Device_? := null
+      registered := false
+      try:
+        created := Device_.init_ this d
+        result = created
+        devices_.add created
+        registered = true
+        return created
+      finally:
+        if not registered:
+          critical-do --no-respect-deadline:
+            if result:
+              result.close-under-reservation_
+            else:
+              spi-device-close_ spi_ d
 
 /**
 A device connected with SPI.
@@ -198,6 +686,11 @@ interface Device extends serial.Device:
   /**
   Transfers the given $data to the device.
 
+  Transfers on devices created by $Bus are serialized. Other tasks continue running
+    while a transfer is in progress. Cancellation aborts the transfer when the
+    hardware supports it; otherwise it waits for the accepted transfer to
+    finish. Native buffers are released before cancellation propagates.
+
   If $read is true, then the transfer is full-duplex, and the read data
     replaces the contents of $data.
   If the device has a dc (data/command) pin, then that pin is set to the
@@ -230,6 +723,12 @@ interface Device extends serial.Device:
 
   /**
   Reserves the bus for this device while executing the given $block.
+
+  For devices created by $Bus, the reservation belongs to the calling task.
+    Within the block, that task
+    may transfer using this device, but must not create, close, transfer using,
+    or reserve another device on the same bus. Other tasks wait for the bus;
+    using this reserved device from another task throws `INVALID_STATE`.
 
   If the system supports it, actively reserves the bus for this device. In that case,
     starts by acquiring the bus. Once that's succeeded, executes the $block. Finally, releases
@@ -302,22 +801,60 @@ abstract class DeviceBase_ implements Device:
 
 /** Device connected to an SPI bus. */
 class Device_ extends DeviceBase_:
-  spi_/Bus := ?
+  static TRANSFER-DONE_ ::= 1 << 0
+
+  spi_ := ?
   device_ := ?
-  owning-bus_/bool := false
+  state_/monitor.ResourceState_ ::= ?
+  transfer-mutex_/monitor.Mutex ::= monitor.Mutex
+  owning-bus-task_/Task? := null
 
   registers_/Registers? := null
 
   /** Deprecated. Use $Bus.device. */
   constructor .spi_ .device_:
+    state_ = monitor.ResourceState_ spi_.spi_ device_
+    initialized := false
+    try:
+      add-finalizer this:: close
+      initialized = true
+    finally:
+      // Bus.device closes the native device if this constructor throws. Drop
+      // the notifier first so it cannot retain a proxy to that deleted state.
+      if not initialized:
+        critical-do --no-respect-deadline: state_.dispose
 
   constructor.init_ .spi_ .device_:
+    state_ = monitor.ResourceState_ spi_.spi_ device_
+    initialized := false
+    try:
+      add-finalizer this:: close
+      initialized = true
+    finally:
+      // Bus.device closes the native device if this constructor throws. Drop
+      // the notifier first so it cannot retain a proxy to that deleted state.
+      if not initialized:
+        critical-do --no-respect-deadline: state_.dispose
 
   /** See $Device.close. */
   close:
-    if device_:
-      spi-device-close_ spi_.spi_ device_
-      device_ = null
+    if owning-bus-task_: throw "INVALID_STATE"
+    bus := spi_
+    if not bus: return
+    if identical bus.reservation-owner_ Task.current: throw "INVALID_STATE"
+    bus.reservation-mutex_.do:
+      close-under-reservation_
+
+  close-under-reservation_:
+    transfer-mutex_.do:
+      if not device_: return
+      critical-do --no-respect-deadline:
+        state_.dispose
+        spi-device-close_ spi_.spi_ device_
+        device_ = null
+        spi_.devices_.remove this
+        spi_ = null
+        remove-finalizer this
 
   /** See $Device.transfer. */
   transfer
@@ -329,19 +866,54 @@ class Device_ extends DeviceBase_:
       --command/int=0
       --address/int=0
       --keep-cs-active/bool=false:
-    if keep-cs-active and not owning-bus_: throw "INVALID_STATE"
-    return spi-transfer_ device_ data command address from to read dc keep-cs-active
+    owner := owning-bus-task_
+    if owner and not identical owner Task.current: throw "INVALID_STATE"
+    bus := spi_
+    if not bus: throw "CLOSED"
+    bus.perform-transfer_ this:
+      transfer-mutex_.do:
+        if not device_ or bus.closing_: throw "CLOSED"
+        if keep-cs-active and not identical owning-bus-task_ Task.current:
+          throw "INVALID_STATE"
+        finished := false
+        try:
+          state_.clear-state TRANSFER-DONE_
+          spi-transfer-start_ device_ data command address from to read dc keep-cs-active
+          state_.wait-for-state TRANSFER-DONE_
+          // A completion callback may precede native descriptor retirement.
+          while not spi-transfer-finish_ device_ data from read: yield
+          finished = true
+        finally:
+          if not finished:
+            critical-do --no-respect-deadline:
+              // Abort retires the operation when supported. Other backends
+              // must drain it before either buffers or bus ownership change.
+              if not spi-transfer-abort_ device_:
+                while not spi-transfer-finish_ device_ data from false: yield
+              state_.clear-state TRANSFER-DONE_
 
   /** See $Device.with-reserved-bus. */
   with-reserved-bus [block]:
-    spi_.reservation-mutex_.do:
-      spi-acquire-bus_ device_
-      owning-bus_ = true
+    if owning-bus-task_: throw "INVALID_STATE"
+    bus := spi_
+    if not bus: throw "CLOSED"
+    if identical bus.reservation-owner_ Task.current: throw "INVALID_STATE"
+    bus.reservation-mutex_.do:
+      if not device_ or bus.closing_: throw "CLOSED"
+      while not spi-acquire-bus_ device_: yield
+      owning-bus-task_ = Task.current
+      bus.reservation-active_ = true
+      bus.reservation-owner_ = Task.current
+      bus.reserved-device_ = this
       try:
         block.call
       finally:
-        owning-bus_ = false
-        spi-release-bus_ device_
+        critical-do --no-respect-deadline:
+          owning-bus-task_ = null
+          bus.reservation-active_ = false
+          bus.reservation-owner_ = null
+          bus.reserved-device_ = null
+          spi-release-bus_ device_
 
 class DevicePath_ extends DeviceBase_:
   static TRANSFER-DONE_ ::= 1 << 0
@@ -478,17 +1050,93 @@ class Registers extends serial.Registers:
 spi-init_ mosi/int miso/int clock/int:
   #primitive.spi.init
 
+spi-target-resource-group_ ::= spi-target-init_
+
+spi-target-init_:
+  #primitive.spi.target-init
+
+spi-target-create_
+    group
+    mosi/int
+    miso/int
+    clock/int
+    cs/int
+    mode/int
+    transmit-lsb-first/bool
+    receive-lsb-first/bool
+    max-transfer-size/int
+    dma/bool:
+  #primitive.spi.target-create
+
+spi-target-close_ group target:
+  #primitive.spi.target-close
+
+spi-target-transfer-start_
+    target
+    transmit/ByteArray
+    receive-size/int
+    fill-byte/int:
+  #primitive.spi.target-transfer-start
+
+spi-target-transfer-finish_ target receive-buffer/ByteArray abort/bool:
+  #primitive.spi.target-transfer-finish
+
+spi-buffer-target-create_
+    group
+    mosi/int
+    miso/int
+    clock/int
+    cs/int
+    mode/int
+    transmit-lsb-first/bool
+    receive-lsb-first/bool
+    receive-queue-depth/int
+    response/ByteArray
+    dma/bool:
+  #primitive.spi.buffer-target-create
+
+spi-buffer-target-arm_ target:
+  #primitive.spi.buffer-target-arm
+
+spi-buffer-target-close_ group target abort/bool:
+  #primitive.spi.buffer-target-close
+
+spi-buffer-target-get_ target index/int:
+  #primitive.spi.buffer-target-get
+
+spi-buffer-target-set_ target index/int value/int:
+  #primitive.spi.buffer-target-set
+
+spi-buffer-target-read_ target index/int result/ByteArray:
+  #primitive.spi.buffer-target-read
+
+spi-buffer-target-write_ target index/int bytes/ByteArray:
+  #primitive.spi.buffer-target-write
+
+spi-buffer-target-receive_ target result/ByteArray:
+  #primitive.spi.buffer-target-receive
+
+spi-buffer-target-dropped-receive-count_ target:
+  #primitive.spi.buffer-target-dropped-receive-count
+
 spi-close_ spi:
   #primitive.spi.close
 
-spi-device_ spi cs/int dc/int frequency/int mode/int command-bits/int address-bits/int:
+spi-device_ spi cs/int dc/int command-bits/int address-bits/int frequency/int mode/int cs-setup-cycles/int cs-hold-cycles/int:
   #primitive.spi.device
 
 spi-device-close_ spi device:
   #primitive.spi.device-close
 
-spi-transfer_ device data/ByteArray command/int address/int from to read/bool dc/int keep-cs-active/bool:
-  #primitive.spi.transfer
+spi-transfer-start_ device data/ByteArray command/int address/int from to read/bool dc/int keep-cs-active/bool:
+  #primitive.spi.transfer-start
+
+spi-transfer-finish_ device data/ByteArray from/int read/bool:
+  #primitive.spi.transfer-finish
+
+// Returns true only when native ownership is retired, including when idle.
+spi-transfer-abort_ device:
+  #primitive.spi.transfer-abort
 
 spi-acquire-bus_ device:
   #primitive.spi.acquire-bus

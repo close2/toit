@@ -37,6 +37,8 @@ namespace toit {
   M(udp,     MODULE_UDP)                     \
   M(tls,     MODULE_TLS)                     \
   M(esp32,   MODULE_ESP32)                   \
+  M(ec618,   MODULE_EC618)                   \
+  M(cellular, MODULE_CELLULAR)               \
   M(i2c,     MODULE_I2C)                     \
   M(i2s,     MODULE_I2S)                     \
   M(spi,     MODULE_SPI)                     \
@@ -46,17 +48,17 @@ namespace toit {
   M(pcnt,    MODULE_PCNT)                    \
   M(crypto,  MODULE_CRYPTO)                  \
   M(crypto_random,  MODULE_CRYPTO_RANDOM)    \
-  M(encoding,MODULE_ENCODING)                \
+  M(encoding, MODULE_ENCODING)               \
   M(font,    MODULE_FONT)                    \
   M(bitmap,  MODULE_BITMAP)                  \
   M(audio,   MODULE_AUDIO)                   \
   M(events,  MODULE_EVENTS)                  \
   M(wifi,    MODULE_WIFI)                    \
-  M(ethernet,MODULE_ETHERNET)                \
+  M(ethernet, MODULE_ETHERNET)               \
   M(ble,     MODULE_BLE)                     \
   M(dhcp,    MODULE_DHCP)                    \
-  M(snapshot,MODULE_SNAPSHOT)                \
-  M(image,   MODULE_IMAGE)                   \
+  M(snapshot, MODULE_SNAPSHOT)               \
+  M(image,    MODULE_IMAGE)                  \
   M(gpio,    MODULE_GPIO)                    \
   M(gpio_linux, MODULE_GPIO_LINUX)           \
   M(adc,     MODULE_ADC)                     \
@@ -69,6 +71,7 @@ namespace toit {
   M(file,    MODULE_FILE)                    \
   M(pipe,    MODULE_PIPE)                    \
   M(stdio,   MODULE_STDIO)                   \
+  M(terminal, MODULE_TERMINAL)               \
   M(zlib,    MODULE_ZLIB)                    \
   M(subprocess, MODULE_SUBPROCESS)           \
   M(math,    MODULE_MATH)                    \
@@ -77,6 +80,26 @@ namespace toit {
   M(debug,   MODULE_DEBUG)                   \
   M(espnow,  MODULE_ESPNOW)                  \
   M(bignum,  MODULE_BIGNUM)                  \
+  M(unix_socket, MODULE_UNIX_SOCKET)         \
+  M(one_wire, MODULE_ONE_WIRE)               \
+  M(watchdog, MODULE_WATCHDOG)               \
+  M(zephyr, MODULE_ZEPHYR)                   \
+
+#define MODULE_WATCHDOG(PRIMITIVE)           \
+  PRIMITIVE(start, 1)                        \
+  PRIMITIVE(feed, 0)                         \
+  PRIMITIVE(stop, 0)                         \
+
+// Dedicated 1-Wire controller operations. Protocol/device logic lives in the
+// one_wire package, which also provides an RMT backend on other platforms.
+#define MODULE_ONE_WIRE(PRIMITIVE)           \
+  PRIMITIVE(capabilities, 1)                 \
+  PRIMITIVE(init, 0)                         \
+  PRIMITIVE(create, 3)                       \
+  PRIMITIVE(close, 2)                        \
+  PRIMITIVE(start, 4)                        \
+  PRIMITIVE(finish, 1)                       \
+  PRIMITIVE(abort, 1)                        \
 
 #define MODULE_CORE(PRIMITIVE)               \
   PRIMITIVE(write_on_stdout, 2)              \
@@ -186,6 +209,7 @@ namespace toit {
   PRIMITIVE(get_generic_resource_group, 0)   \
   PRIMITIVE(process_signal_kill, 1)          \
   PRIMITIVE(process_current_id, 0)           \
+  PRIMITIVE(process_system_id, 0)            \
   PRIMITIVE(process_send, 3)                 \
   PRIMITIVE(pid_for_external_id, 1)          \
   PRIMITIVE(process_get_priority, 1)         \
@@ -283,6 +307,19 @@ namespace toit {
   PRIMITIVE(get_option, 3)                   \
   PRIMITIVE(set_option, 4)                   \
   PRIMITIVE(gc, 1)                           \
+
+#define MODULE_UNIX_SOCKET(PRIMITIVE)        \
+  PRIMITIVE(init, 0)                         \
+  PRIMITIVE(connect, 2)                      \
+  PRIMITIVE(listen, 3)                       \
+  PRIMITIVE(accept, 2)                       \
+  PRIMITIVE(read, 2)                         \
+  PRIMITIVE(write, 5)                        \
+  PRIMITIVE(close_write, 2)                  \
+  PRIMITIVE(close, 2)                        \
+  PRIMITIVE(error_number, 1)                 \
+  PRIMITIVE(error, 1)                        \
+  PRIMITIVE(path, 2)                         \
 
 #define MODULE_UDP(PRIMITIVE)                \
   PRIMITIVE(init, 0)                         \
@@ -398,7 +435,7 @@ namespace toit {
   PRIMITIVE(ota_begin, 2)                    \
   PRIMITIVE(ota_write, 1)                    \
   PRIMITIVE(ota_end, 2)                      \
-  PRIMITIVE(ota_state, 0)                    \
+  PRIMITIVE(ota_state, 1)                    \
   PRIMITIVE(ota_validate, 0)                 \
   PRIMITIVE(ota_rollback, 0)                 \
   PRIMITIVE(reset_reason, 0)                 \
@@ -425,17 +462,73 @@ namespace toit {
   PRIMITIVE(pm_lock_release, 1)              \
   PRIMITIVE(pm_locks_dump, 0)                \
 
+#define MODULE_EC618(PRIMITIVE)              \
+  PRIMITIVE(console_uart_id, 0)              \
+  PRIMITIVE(slot_active, 0)                  \
+  PRIMITIVE(slot_inactive_erase, 1)          \
+  PRIMITIVE(slot_inactive_write, 2)          \
+  PRIMITIVE(slot_reloc_begin, 1)             \
+  PRIMITIVE(slot_reloc_end, 0)               \
+  PRIMITIVE(slot_stage_and_reset, 0)         \
+  PRIMITIVE(slot_stage, 0)                   \
+  PRIMITIVE(slot_mark_valid, 0)              \
+  PRIMITIVE(slot_mark_invalid_and_reset, 0)  \
+  PRIMITIVE(slot_trial, 0)                   \
+  PRIMITIVE(slot_program_mode, 1)            \
+  PRIMITIVE(reset_reason, 0)                 \
+  PRIMITIVE(watchdog_init, 1)                \
+  PRIMITIVE(watchdog_feed, 0)                \
+  PRIMITIVE(watchdog_deinit, 0)              \
+  PRIMITIVE(wakeup_pin_values, 0)            \
+  PRIMITIVE(wakeup_cause, 0)                 \
+  PRIMITIVE(wakeup_pad_configure, 6)         \
+  PRIMITIVE(base_id, 0)                      \
+  PRIMITIVE(slot_size, 0)                    \
+  PRIMITIVE(console_uart_set, 1)             \
+
+#define MODULE_ZEPHYR(PRIMITIVE)             \
+  PRIMITIVE(reset_reason, 0)                 \
+  PRIMITIVE(supported_reset_reasons, 0)       \
+  PRIMITIVE(prepare_poweroff, 2)             \
+  PRIMITIVE(validate_sleep, 1)               \
+
+#define MODULE_CELLULAR(PRIMITIVE)           \
+  PRIMITIVE(init, 0)                         \
+  PRIMITIVE(close, 1)                        \
+  PRIMITIVE(configure, 2)                    \
+  PRIMITIVE(connect, 1)                      \
+  PRIMITIVE(disconnect, 2)                   \
+  PRIMITIVE(disconnect_reason, 1)            \
+  PRIMITIVE(get_ip, 2)                       \
+  PRIMITIVE(get_cell_info, 0)                \
+
 #define MODULE_I2C(PRIMITIVE)                \
   PRIMITIVE(init, 0)                         \
+  PRIMITIVE(target_init, 0)                  \
+  PRIMITIVE(target_create, 11)               \
+  PRIMITIVE(target_close, 2)                 \
+  PRIMITIVE(target_receive, 1)               \
+  PRIMITIVE(target_write, 3)                 \
+  PRIMITIVE(target_set_write_pending, 2)     \
+  PRIMITIVE(target_set_handler_mode, 2)      \
+  PRIMITIVE(target_take_request_count, 1)    \
+  PRIMITIVE(target_dropped_receive_count, 1) \
+  PRIMITIVE(register_target_create, 11)      \
+  PRIMITIVE(register_target_close, 2)        \
+  PRIMITIVE(register_target_get, 2)          \
+  PRIMITIVE(register_target_set, 3)          \
+  PRIMITIVE(register_target_read, 3)         \
+  PRIMITIVE(register_target_write, 3)        \
+  PRIMITIVE(register_target_dropped_write_count, 1) \
   PRIMITIVE(bus_create, 4)                   \
   PRIMITIVE(bus_close, 1)                    \
   PRIMITIVE(bus_probe, 3)                    \
-  PRIMITIVE(bus_reset, 1)                    \
+  PRIMITIVE(bus_probe_finish, 1)             \
+  PRIMITIVE(bus_abort_controller_operation, 1) \
   PRIMITIVE(device_create, 6)                \
   PRIMITIVE(device_close, 1)                 \
-  PRIMITIVE(device_write, 2)                 \
-  PRIMITIVE(device_read, 3)                  \
-  PRIMITIVE(device_write_read, 4)            \
+  PRIMITIVE(device_transfer_start, 3)        \
+  PRIMITIVE(device_transfer_finish, 3)       \
 
 #define MODULE_I2S(PRIMITIVE)                \
   PRIMITIVE(init, 0)                         \
@@ -449,13 +542,30 @@ namespace toit {
   PRIMITIVE(read_to_buffer, 2)               \
   PRIMITIVE(errors_underrun, 1)              \
   PRIMITIVE(errors_overrun, 1)               \
+  PRIMITIVE(configure_buffered, 14)          \
 
 #define MODULE_SPI(PRIMITIVE)                \
   PRIMITIVE(init, 3)                         \
+  PRIMITIVE(target_init, 0)                  \
+  PRIMITIVE(target_create, 10)               \
+  PRIMITIVE(target_close, 2)                 \
+  PRIMITIVE(target_transfer_start, 4)        \
+  PRIMITIVE(target_transfer_finish, 3)       \
+  PRIMITIVE(buffer_target_create, 11)        \
+  PRIMITIVE(buffer_target_arm, 1)            \
+  PRIMITIVE(buffer_target_close, 3)          \
+  PRIMITIVE(buffer_target_get, 2)            \
+  PRIMITIVE(buffer_target_set, 3)            \
+  PRIMITIVE(buffer_target_read, 3)           \
+  PRIMITIVE(buffer_target_write, 3)          \
+  PRIMITIVE(buffer_target_receive, 2)        \
+  PRIMITIVE(buffer_target_dropped_receive_count, 1) \
   PRIMITIVE(close, 1)                        \
-  PRIMITIVE(device, 7)                       \
+  PRIMITIVE(device, 9)                       \
   PRIMITIVE(device_close, 2)                 \
-  PRIMITIVE(transfer, 9)                     \
+  PRIMITIVE(transfer_start, 9)               \
+  PRIMITIVE(transfer_finish, 4)              \
+  PRIMITIVE(transfer_abort, 1)               \
   PRIMITIVE(acquire_bus, 1)                  \
   PRIMITIVE(release_bus, 1)                  \
 
@@ -626,7 +736,7 @@ namespace toit {
   PRIMITIVE(config, 7)                       \
   PRIMITIVE(get, 1)                          \
   PRIMITIVE(set, 2)                          \
-  PRIMITIVE(config_interrupt, 2)             \
+  PRIMITIVE(config_interrupt, 3)             \
   PRIMITIVE(last_edge_trigger_timestamp, 1)  \
   PRIMITIVE(set_open_drain, 2)               \
   PRIMITIVE(set_pull, 2)                     \
@@ -656,6 +766,8 @@ namespace toit {
   PRIMITIVE(get, 2)                         \
   PRIMITIVE(get_raw, 1)                     \
   PRIMITIVE(close, 1)                       \
+  PRIMITIVE(init_group, 0)                  \
+  PRIMITIVE(cancel, 1)                      \
 
 #define MODULE_DAC(PRIMITIVE)               \
   PRIMITIVE(init, 0)                        \
@@ -756,11 +868,22 @@ namespace toit {
   PRIMITIVE(fork2, 10)                       \
   PRIMITIVE(fd, 1)                           \
   PRIMITIVE(is_a_tty, 1)                     \
+  PRIMITIVE(write_result, 2)                 \
 
 #define MODULE_STDIO(PRIMITIVE)              \
   PRIMITIVE(stdin_init, 0)                   \
   PRIMITIVE(stdin_open, 1)                   \
   PRIMITIVE(stdin_read, 1)                   \
+
+#define MODULE_TERMINAL(PRIMITIVE)           \
+  PRIMITIVE(init, 0)                         \
+  PRIMITIVE(is_terminal, 1)                  \
+  PRIMITIVE(enter_raw, 2)                    \
+  PRIMITIVE(restore, 2)                      \
+  PRIMITIVE(size, 1)                         \
+  PRIMITIVE(resize_init, 0)                  \
+  PRIMITIVE(resize_watch, 2)                 \
+  PRIMITIVE(resize_unwatch, 2)               \
 
 #define MODULE_ZLIB(PRIMITIVE)               \
   PRIMITIVE(adler32_start, 1)                \
@@ -1106,6 +1229,7 @@ Object* get_absolute_path(Process* process, const wchar_t* pathname, wchar_t* ou
 #define _A_T_GpioResourceGroup(N, name)   MAKE_UNPACKING_MACRO(GpioResourceGroup, N, name)
 #define _A_T_TouchResourceGroup(N, name)  MAKE_UNPACKING_MACRO(TouchResourceGroup, N, name)
 #define _A_T_I2cResourceGroup(N, name)    MAKE_UNPACKING_MACRO(I2cResourceGroup, N, name)
+#define _A_T_I2cTargetResourceGroup(N, name) MAKE_UNPACKING_MACRO(I2cTargetResourceGroup, N, name)
 #define _A_T_I2sResourceGroup(N, name)    MAKE_UNPACKING_MACRO(I2sResourceGroup, N, name)
 #define _A_T_PersistentResourceGroup(N, name) MAKE_UNPACKING_MACRO(PersistentResourceGroup, N, name)
 #define _A_T_PipeResourceGroup(N, name)   MAKE_UNPACKING_MACRO(PipeResourceGroup, N, name)
@@ -1113,25 +1237,30 @@ Object* get_absolute_path(Process* process, const wchar_t* pathname, wchar_t* ou
 #define _A_T_ResourceGroup(N, name)       MAKE_UNPACKING_MACRO(ResourceGroup, N, name)
 #define _A_T_SpiDevice(N, name)           MAKE_UNPACKING_MACRO(SpiDevice, N, name)
 #define _A_T_SpiResourceGroup(N, name)    MAKE_UNPACKING_MACRO(SpiResourceGroup, N, name)
+#define _A_T_SpiTargetResourceGroup(N, name) MAKE_UNPACKING_MACRO(SpiTargetResourceGroup, N, name)
 #define _A_T_SpiFlashResourceGroup(N, name)  MAKE_UNPACKING_MACRO(SpiFlashResourceGroup, N, name)
 #define _A_T_SignalResourceGroup(N, name) MAKE_UNPACKING_MACRO(SignalResourceGroup, N, name)
 #define _A_T_SocketResourceGroup(N, name) MAKE_UNPACKING_MACRO(SocketResourceGroup, N, name)
 #define _A_T_TcpResourceGroup(N, name)    MAKE_UNPACKING_MACRO(TcpResourceGroup, N, name)
+#define _A_T_UnixSocketResourceGroup(N, name) MAKE_UNPACKING_MACRO(UnixSocketResourceGroup, N, name)
 #define _A_T_MbedTlsResourceGroup(N, name)MAKE_UNPACKING_MACRO(MbedTlsResourceGroup, N, name)
 #define _A_T_TimerResourceGroup(N, name)  MAKE_UNPACKING_MACRO(TimerResourceGroup, N, name)
 #define _A_T_UdpResourceGroup(N, name)    MAKE_UNPACKING_MACRO(UdpResourceGroup, N, name)
 #define _A_T_UartResourceGroup(N, name)   MAKE_UNPACKING_MACRO(UartResourceGroup, N, name)
 #define _A_T_StdinResourceGroup(N, name)  MAKE_UNPACKING_MACRO(StdinResourceGroup, N, name)
+#define _A_T_TerminalResizeResourceGroup(N, name) MAKE_UNPACKING_MACRO(TerminalResizeResourceGroup, N, name)
 #define _A_T_WifiResourceGroup(N, name)   MAKE_UNPACKING_MACRO(WifiResourceGroup, N, name)
 #define _A_T_EthernetResourceGroup(N, name) MAKE_UNPACKING_MACRO(EthernetResourceGroup, N, name)
 #define _A_T_BleResourceGroup(N, name)    MAKE_UNPACKING_MACRO(BleResourceGroup, N, name)
 #define _A_T_X509ResourceGroup(N, name)   MAKE_UNPACKING_MACRO(X509ResourceGroup, N, name)
 #define _A_T_PwmResourceGroup(N, name)    MAKE_UNPACKING_MACRO(PwmResourceGroup, N, name)
+#define _A_T_OneWireResourceGroup(N, name) MAKE_UNPACKING_MACRO(OneWireResourceGroup, N, name)
 #define _A_T_RpcResourceGroup(N, name)    MAKE_UNPACKING_MACRO(RpcResourceGroup, N, name)
 #define _A_T_RmtResourceGroup(N, name)    MAKE_UNPACKING_MACRO(RmtResourceGroup, N, name)
 #define _A_T_PcntUnitResourceGroup(N, name) MAKE_UNPACKING_MACRO(PcntUnitResourceGroup, N, name)
 #define _A_T_EspNowResourceGroup(N, name) MAKE_UNPACKING_MACRO(EspNowResourceGroup, N, name)
 #define _A_T_RsaGenerationResourceGroup(N, name) MAKE_UNPACKING_MACRO(RsaGenerationResourceGroup, N, name)
+#define _A_T_CellularResourceGroup(N, name) MAKE_UNPACKING_MACRO(CellularResourceGroup, N, name)
 
 #define _A_T_Resource(N, name)            MAKE_UNPACKING_MACRO(Resource, N, name)
 #define _A_T_Directory(N, name)           MAKE_UNPACKING_MACRO(Directory, N, name)
@@ -1139,6 +1268,8 @@ Object* get_absolute_path(Process* process, const wchar_t* pathname, wchar_t* ou
 #define _A_T_ImageOutputStream(N, name)   MAKE_UNPACKING_MACRO(ImageOutputStream, N, name)
 #define _A_T_I2cBusResource(N, name)      MAKE_UNPACKING_MACRO(I2cBusResource, N, name)
 #define _A_T_I2cDeviceResource(N, name)   MAKE_UNPACKING_MACRO(I2cDeviceResource, N, name)
+#define _A_T_I2cRegisterTargetResource(N, name) MAKE_UNPACKING_MACRO(I2cRegisterTargetResource, N, name)
+#define _A_T_I2cTargetResource(N, name)   MAKE_UNPACKING_MACRO(I2cTargetResource, N, name)
 #define _A_T_IntResource(N, name)         MAKE_UNPACKING_MACRO(IntResource, N, name)
 #define _A_T_LookupResult(N, name)        MAKE_UNPACKING_MACRO(LookupResult, N, name)
 #define _A_T_LwipSocket(N, name)          MAKE_UNPACKING_MACRO(LwipSocket, N, name)
@@ -1152,9 +1283,11 @@ Object* get_absolute_path(Process* process, const wchar_t* pathname, wchar_t* ou
 #define _A_T_RsaGenerationResource(N, name) MAKE_UNPACKING_MACRO(RsaGenerationResource, N, name)
 #define _A_T_BaseMbedTlsSocket(N, name)   MAKE_UNPACKING_MACRO(BaseMbedTlsSocket, N, name)
 #define _A_T_X509Certificate(N, name)     MAKE_UNPACKING_MACRO(X509Certificate, N, name)
+#define _A_T_TlsHandshakeToken(N, name)   MAKE_UNPACKING_MACRO(TlsHandshakeToken, N, name)
 #define _A_T_AesContext(N, name)          MAKE_UNPACKING_MACRO(AesContext, N, name)
 #define _A_T_AesCbcContext(N, name)       MAKE_UNPACKING_MACRO(AesCbcContext, N, name)
 #define _A_T_FlashRegion(N, name)         MAKE_UNPACKING_MACRO(FlashRegion, N, name)
+#define _A_T_CellularEvents(N, name)      MAKE_UNPACKING_MACRO(CellularEvents, N, name)
 #define _A_T_Sha1(N, name)                MAKE_UNPACKING_MACRO(Sha1, N, name)
 #define _A_T_Blake2s(N, name)             MAKE_UNPACKING_MACRO(Blake2s, N, name)
 #define _A_T_Siphash(N, name)             MAKE_UNPACKING_MACRO(Siphash, N, name)
@@ -1167,6 +1300,8 @@ Object* get_absolute_path(Process* process, const wchar_t* pathname, wchar_t* ou
 #define _A_T_GpioChipResource(N, name)    MAKE_UNPACKING_MACRO(GpioChipResource, N, name)
 #define _A_T_UartResource(N, name)        MAKE_UNPACKING_MACRO(UartResource, N, name)
 #define _A_T_StdinResource(N, name)       MAKE_UNPACKING_MACRO(StdinResource, N, name)
+#define _A_T_TerminalModeResource(N, name) MAKE_UNPACKING_MACRO(TerminalModeResource, N, name)
+#define _A_T_TerminalResizeResource(N, name) MAKE_UNPACKING_MACRO(TerminalResizeResource, N, name)
 #define _A_T_UdpSocketResource(N, name)   MAKE_UNPACKING_MACRO(UdpSocketResource, N, name)
 #define _A_T_TcpSocketResource(N, name)   MAKE_UNPACKING_MACRO(TcpSocketResource, N, name)
 #define _A_T_TcpServerSocketResource(N, name)   MAKE_UNPACKING_MACRO(TcpServerSocketResource, N, name)
@@ -1175,10 +1310,14 @@ Object* get_absolute_path(Process* process, const wchar_t* pathname, wchar_t* ou
 #define _A_T_WritePipeResource(N, name)   MAKE_UNPACKING_MACRO(WritePipeResource, N, name)
 #define _A_T_I2sResource(N, name)         MAKE_UNPACKING_MACRO(I2sResource, N, name)
 #define _A_T_SpiResource(N, name)         MAKE_UNPACKING_MACRO(SpiResource, N, name)
+#define _A_T_SpiTargetResource(N, name)   MAKE_UNPACKING_MACRO(SpiTargetResource, N, name)
+#define _A_T_SpiBufferTargetResource(N, name) MAKE_UNPACKING_MACRO(SpiBufferTargetResource, N, name)
 #define _A_T_AdcResource(N, name)         MAKE_UNPACKING_MACRO(AdcResource, N, name)
+#define _A_T_AdcResourceGroup(N, name)    MAKE_UNPACKING_MACRO(AdcResourceGroup, N, name)
 #define _A_T_DacResource(N, name)         MAKE_UNPACKING_MACRO(DacResource, N, name)
 #define _A_T_PmLockResource(N, name)      MAKE_UNPACKING_MACRO(PmLockResource, N, name)
 #define _A_T_PwmResource(N, name)         MAKE_UNPACKING_MACRO(PwmResource, N, name)
+#define _A_T_OneWireResource(N, name)     MAKE_UNPACKING_MACRO(OneWireResource, N, name)
 #define _A_T_TouchResource(N, name)       MAKE_UNPACKING_MACRO(TouchResource, N, name)
 #define _A_T_PcntUnitResource(N, name)    MAKE_UNPACKING_MACRO(PcntUnitResource, N, name)
 #define _A_T_EspNowResource(N, name)      MAKE_UNPACKING_MACRO(EspNowResource, N, name)
@@ -1324,10 +1463,15 @@ Object* get_absolute_path(Process* process, const wchar_t* pathname, wchar_t* ou
   _A_T_##t12(11, n12); \
   _A_T_##t13(12, n13);
 
-#define _OVERRIDE(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, _17, _18, _19, _20, _21, _22, _23, _24, _25, _26, NAME, ...) NAME
+#define _A_28(t1, n1, t2, n2, t3, n3, t4, n4, t5, n5, t6, n6, t7, n7, t8, n8, t9, n9, t10, n10, t11, n11, t12, n12, t13, n13, t14, n14) \
+  _A_26(t1, n1, t2, n2, t3, n3, t4, n4, t5, n5, t6, n6, t7, n7, t8, n8, t9, n9, t10, n10, t11, n11, t12, n12, t13, n13) \
+  _A_T_##t14(13, n14);
+
+#define _OVERRIDE(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, _17, _18, _19, _20, _21, _22, _23, _24, _25, _26, _27, _28, NAME, ...) NAME
 
 #define ARGS(...)        \
   _OVERRIDE(__VA_ARGS__, \
+    _A_28, _ODD,         \
     _A_26, _ODD,         \
     _A_24, _ODD,         \
     _A_22, _ODD,         \
@@ -1351,6 +1495,11 @@ Object* get_absolute_path(Process* process, const wchar_t* pathname, wchar_t* ou
 
 // ----------------------------------------------------------------------------
 
+// Macros to count the modules and the primitives in each module.
+#define MODULE_COUNT_ONE(name, entries) + 1
+#define MODULE_PRIMITIVE_COUNT_ONE(name, arity) + 1
+#define MODULE_PRIMITIVE_COUNT(name, entries) 0 entries(MODULE_PRIMITIVE_COUNT_ONE),
+
 struct PrimitiveEntry {
   void* function;
   int arity;
@@ -1363,16 +1512,25 @@ class Primitive {
   static void set_up();
 
   // Use temporary tagging for marking an error.
-  static bool is_error(Object* object) { return object->is_marked(); }
+  // The result of a primitive can be the smi zero, which is the null
+  // pointer. Check the tag bits without calling a member function on it.
+  static bool is_error(Object* object) {
+    return (reinterpret_cast<uword>(object) & Object::NON_SMI_TAG_MASK) == Object::MARKED_TAG;
+  }
   static HeapObject* mark_as_error(HeapObject* object) { return object->mark(); }
   static Object* unmark_from_error(Program* program, Object* object);
   static Object* os_error(int error, Process* process, const char* operation = null);
   static Object* return_not_a_smi(Process* process, Object* value);
 
-  // Module-specific primitive lookup. May return null if the primitive isn't linked in.
+  static const unsigned MODULE_COUNT = 0 MODULES(MODULE_COUNT_ONE);
+
+  // Module-specific primitive lookup. May return null if the primitive isn't
+  // linked in, or if the module or index is out of range.
   static const PrimitiveEntry* at(unsigned module, unsigned index) {
+    if (module >= MODULE_COUNT) return null;
     const PrimitiveEntry* table = primitives_[module];
-    return (table == null) ? null : &table[index];
+    if (table == null || index >= primitive_counts_[module]) return null;
+    return &table[index];
   }
 
   // Allocates or returns allocation failure.
@@ -1387,6 +1545,7 @@ class Primitive {
 
  private:
   static const PrimitiveEntry* primitives_[];
+  static const unsigned primitive_counts_[];
 };
 
 } // namespace toit

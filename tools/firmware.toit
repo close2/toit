@@ -22,6 +22,7 @@ import system show platform
 import uuid show *
 
 import encoding.json
+import encoding.hex
 import encoding.ubjson
 import encoding.tison
 
@@ -38,13 +39,27 @@ import semver
 import tar
 
 import ..system.extensions.host.run-image-boot-sh
+import .ec618.slot-reloc show SlotRelocTable
+import .firmware.ec618 as firmware-ec618
+import .firmware.zephyr as firmware-zephyr
+import .firmware.nrf-cli as firmware-nrf-cli
+import .firmware.nrf-flash as firmware-nrf-flash
+import .firmware.image-details as image-details
 import .image
 import .snapshot
 import .snapshot-to-image
 
-ENVELOPE-FORMAT-VERSION ::= 8
+ENVELOPE-FORMAT-VERSION-ESP32-HOST ::= 8
+ENVELOPE-FORMAT-VERSION-EC618      ::= 1000
+// 1001 and 1002 are used by the pending RP2350 and RP2040 ports.
+ENVELOPE-FORMAT-VERSION-ZEPHYR     ::= 1003
+ENVELOPE-FORMAT-VERSION-ZEPHYR-NRF5340 ::= 1004
+
+AR-ENTRY-ZEPHYR-FIRMWARE-BIN ::= "\$zephyr-fw.bin"
+AR-ENTRY-ZEPHYR-NETWORK-BIN ::= "\$zephyr-net.bin"
 
 WORD-SIZE-ESP32 ::= 4
+WORD-SIZE-EC618 ::= firmware-ec618.WORD-SIZE
 
 // Shared AR entries.
 AR-ENTRY-INFO       ::= "\$envelope"
@@ -75,11 +90,36 @@ AR-ENTRY-ESP32-FILE-MAP ::= {
 // Host AR entries.
 AR-ENTRY-HOST-RUN-IMAGE ::= "\$run-image"
 
+// EC618 AR entries.
+AR-ENTRY-EC618-FIRMWARE-BIN ::= "\$ec618-fw.bin"
+// The CP (modem-core) image. Bundled so `flash` can program a matching
+// CP — a mismatched CP resets the chip a few seconds after the modem is
+// enabled.
+AR-ENTRY-EC618-CP-BIN ::= "\$ec618-cp.bin"
+// The "SRL3" dual-slot relocation table (built by tools/ec618/gen-slot-reloc.toit
+// from the canonical neutral-base link). Carried in the envelope so `extract` can place the
+// bundled extension inside the VM slot and relocate it with the VM body
+// using one relocation pass. Every EC618 envelope must carry this entry.
+AR-ENTRY-EC618-RELOC ::= "\$ec618-reloc.bin"
+// The VM's writable-.data init image (the per-slot data region, built by
+// tools/ec618/gen-slot-reloc.toit alongside the reloc table). Each firmware
+// carries its OWN .data so an A!=B OTA boots correct VM state: the bytes ride
+// inside the slot after the VM body+extension (verbatim, never relocated), and
+// the device copies the active slot's copy to __vm_data_start at boot. Its size
+// must equal the relocation table's data_size. (The AR
+// name must stay <=16 chars, like the other entries.)
+AR-ENTRY-EC618-VM-DATA ::= "\$ec618-data.bin"
+
 SYSTEM-CONTAINER-NAME ::= "system"
 
 OPTION-ENVELOPE     ::= "envelope"
 OPTION-OUTPUT       ::= "output"
 OPTION-OUTPUT-SHORT ::= "o"
+
+require-envelope_ invocation/cli.Invocation -> string:
+  path := invocation[OPTION-ENVELOPE]
+  if not path: invocation.cli.ui.abort "Missing required option '--envelope'."
+  return path
 
 PROPERTY-CONTAINER-FLAGS ::= "\$container-flags"
 
@@ -124,10 +164,10 @@ write-file path/string --ui/cli.Ui [block] -> none:
     stream.close
 
 main arguments/List:
-  firmware-cmd := build-command --create-esp32-only
+  firmware-cmd := build-command --legacy-create-layout
   firmware-cmd.run arguments
 
-build-command --create-esp32-only/bool=false -> cli.Command:
+build-command --legacy-create-layout/bool=false -> cli.Command:
   firmware-cmd := cli.Command "firmware"
       --help="""
         Manipulate firmware envelopes.
@@ -139,14 +179,18 @@ build-command --create-esp32-only/bool=false -> cli.Command:
         cli.OptionPath OPTION-ENVELOPE
             --short-name="e"
             --help="Set the envelope to work on."
-            --required
       ]
-  if create-esp32-only:
+  if legacy-create-layout:
+    // Preserve the standalone tool's historical spelling. The SDK command
+    // uses the unambiguous `toit tool firmware create esp32` hierarchy.
     firmware-cmd.add (create-esp32-cmd --name="create")
+    firmware-cmd.add (create-ec618-cmd --name="create-ec618")
+    firmware-cmd.add (create-zephyr-cmd --name="create-zephyr")
   else:
     firmware-cmd.add create-cmd
   firmware-cmd.add extract-cmd
   firmware-cmd.add flash-cmd
+  firmware-cmd.add firmware-nrf-cli.deploy-command
   firmware-cmd.add container-cmd
   firmware-cmd.add property-cmd
   firmware-cmd.add show-cmd
@@ -163,7 +207,9 @@ create-cmd -> cli.Command:
         Create a firmware envelope of the specified kind.
         """
   cmd.add (create-esp32-cmd --name="esp32")
+  cmd.add create-ec618-cmd
   cmd.add create-host-cmd
+  cmd.add create-zephyr-cmd
   return cmd
 
 create-esp32-cmd --name/string -> cli.Command:
@@ -185,7 +231,7 @@ create-esp32-cmd --name/string -> cli.Command:
       --run=:: create-envelope-esp32 it
 
 create-envelope-esp32 invocation/cli.Invocation -> none:
-  output-path := invocation[OPTION-ENVELOPE]
+  output-path := require-envelope_ invocation
   input-path := invocation["firmware.bin"]
 
   ui := invocation.cli.ui
@@ -218,6 +264,120 @@ create-envelope-esp32 invocation/cli.Invocation -> none:
       --word-size=WORD-SIZE-ESP32
   envelope.store output-path --ui=ui
 
+create-ec618-cmd --name/string="ec618" -> cli.Command:
+  return cli.Command name
+      --help="""
+        Create a firmware envelope from an EC618 firmware binary.
+
+        The firmware binary is the AP binary produced by the EC618 build.
+        """
+      --options=[
+        cli.OptionPath "firmware.bin"
+            --help="Set the firmware binary (the AP image)."
+            --required,
+        cli.OptionPath "cp.bin"
+            --help="Set the CP (modem-core) image, so 'flash' can program a matching CP."
+            --required,
+        cli.OptionPath "reloc.bin"
+            --help="Set the required dual-slot relocation table (slot-reloc.bin)."
+            --required,
+        cli.OptionPath "data.bin"
+            --help="Set the per-slot VM .data init image (slot-data.bin) carried inside each slot.",
+        cli.OptionPath "system.snapshot"
+            --required,
+      ]
+      --run=:: create-envelope-ec618 it
+
+create-envelope-ec618 invocation/cli.Invocation -> none:
+  output-path := require-envelope_ invocation
+  input-path := invocation["firmware.bin"]
+
+  ui := invocation.cli.ui
+
+  firmware-bin-data := read-file input-path --ui=ui
+  system-snapshot-content := read-file invocation["system.snapshot"] --ui=ui
+  system-snapshot := SnapshotBundle system-snapshot-content
+
+  reloc := read-file invocation["reloc.bin"] --ui=ui
+  reloc-table := SlotRelocTable.parse reloc
+  firmware-ec618.validate-envelope-base firmware-bin-data reloc-table
+
+  // For EC618, we include the raw firmware binary without stripping
+  // DROM extensions (no ESP32-style segment parsing needed). This is the
+  // complete AP image, including the exact base verified above.
+  entries := {
+    AR-ENTRY-EC618-FIRMWARE-BIN: firmware-bin-data,
+    SYSTEM-CONTAINER-NAME: system-snapshot-content,
+    AR-ENTRY-PROPERTIES: json.encode {
+      PROPERTY-CONTAINER-FLAGS: {
+        SYSTEM-CONTAINER-NAME: IMAGE-FLAG-RUN-BOOT | IMAGE-FLAG-RUN-CRITICAL,
+      },
+    },
+  }
+
+  entries[AR-ENTRY-EC618-CP-BIN] = read-file invocation["cp.bin"] --ui=ui
+
+  entries[AR-ENTRY-EC618-RELOC] = reloc
+
+  data-path := invocation["data.bin"]
+  if data-path:
+    data := read-file data-path --ui=ui
+    if data.size != reloc-table.data-size:
+      ui.abort "EC618 relocation table requires 0x$(%x reloc-table.data-size) bytes of VM .data, but '$data-path' contains 0x$(%x data.size)."
+    entries[AR-ENTRY-EC618-VM-DATA] = data
+  else if reloc-table.data-size != 0:
+    ui.abort "EC618 relocation table requires a VM .data image; pass --data.bin."
+
+  envelope := Envelope.create entries
+      --sdk-version=system-snapshot.sdk-version
+      --kind=Envelope.KIND-EC618
+      --word-size=WORD-SIZE-EC618
+  envelope.store output-path --ui=ui
+
+create-zephyr-cmd --name/string="zephyr" -> cli.Command:
+  return cli.Command name
+      --help="Create an envelope from a 32-bit Zephyr firmware with a final Toit extension."
+      --options=[
+        cli.OptionPath "firmware.bin" --required,
+        cli.OptionPath "system.snapshot" --required,
+        cli.OptionPath "network.bin"
+            --help="Include the matching nRF5340 network-core controller.",
+      ]
+      --run=:: create-envelope-zephyr it
+
+create-envelope-zephyr invocation/cli.Invocation -> none:
+  ui := invocation.cli.ui
+  binary := read-file invocation["firmware.bin"] --ui=ui
+  layout := firmware-zephyr.Layout binary
+  content := read-file invocation["system.snapshot"] --ui=ui
+  snapshot := SnapshotBundle content
+  if layout.sdk-uuid != (sdk-version-uuid --sdk-version=snapshot.sdk-version):
+    ui.abort "Zephyr firmware and system snapshot use different SDKs."
+  entries := {
+    AR-ENTRY-ZEPHYR-FIRMWARE-BIN: binary,
+    SYSTEM-CONTAINER-NAME: content,
+    AR-ENTRY-PROPERTIES: json.encode {
+      PROPERTY-CONTAINER-FLAGS: {
+        SYSTEM-CONTAINER-NAME: IMAGE-FLAG-RUN-BOOT | IMAGE-FLAG-RUN-CRITICAL,
+      },
+    },
+  }
+  if network-path := invocation["network.bin"]:
+    validate-nrf5340-envelope-layout_ binary layout
+    network := read-file network-path --ui=ui
+    firmware-zephyr.validate-nrf5340-controller network
+    entries[AR-ENTRY-ZEPHYR-NETWORK-BIN] = network
+  envelope := Envelope.create entries
+      --sdk-version=snapshot.sdk-version
+      --kind=Envelope.KIND-ZEPHYR
+      --word-size=4
+  envelope.store (require-envelope_ invocation) --ui=ui
+
+validate-nrf5340-envelope-layout_ binary/ByteArray layout/firmware-zephyr.Layout -> none:
+  geometry := firmware-nrf-flash.validate-application binary --scan-size=layout.extension-offset
+  if layout.load-address != geometry.code-address or layout.limit != geometry.code-address + geometry.code-size:
+    throw "Zephyr envelope and nRF5340 code partition layouts disagree."
+
 create-host-cmd -> cli.Command:
   return cli.Command "host"
       --help="""
@@ -233,7 +393,7 @@ create-host-cmd -> cli.Command:
       --run=:: create-envelope-host it
 
 create-envelope-host invocation/cli.Invocation -> none:
-  output-path := invocation[OPTION-ENVELOPE]
+  output-path := require-envelope_ invocation
 
   word-size := invocation["word-size"]
   run-image-path := invocation["run-image"]
@@ -403,7 +563,7 @@ container-install invocation/cli.Invocation -> none:
       properties
 
 container-extract invocation/cli.Invocation -> none:
-  input-path := invocation[OPTION-ENVELOPE]
+  input-path := require-envelope_ invocation
   ui := invocation.cli.ui
   name := get-container-name invocation
   entries := (Envelope.load input-path --ui=ui).entries
@@ -429,7 +589,7 @@ container-list invocation/cli.Invocation -> none:
   ui := invocation.cli.ui
 
   output-path := invocation[OPTION-OUTPUT]
-  input-path := invocation[OPTION-ENVELOPE]
+  input-path := require-envelope_ invocation
   envelope := Envelope.load input-path --ui=ui
   entries := envelope.entries
 
@@ -518,7 +678,7 @@ property-cmd -> cli.Command:
   return cmd
 
 property-get invocation/cli.Invocation -> none:
-  input-path := invocation[OPTION-ENVELOPE]
+  input-path := require-envelope_ invocation
   key := invocation["key"]
 
   ui := invocation.cli.ui
@@ -596,6 +756,12 @@ extract-cmd -> cli.Command:
         - image: the complete flash image (bootloader, partitions, and app).
           Can be flashed to address 0x0 using 'esptool', or run on QEMU/Wokwi.
         - qemu: a deprecated alias for 'image'.
+        For Zephyr:
+        - binary: the native firmware and bundled containers, linked at the
+          load address recorded in its layout descriptor. Available only for
+          application-only envelopes.
+        - tar: an nRF5340 application/controller bundle for the board SWD tool.
+          OTA and configuration are not supported yet.
         For host:
         - tar: a tar ball with a bash script to run the extracted firmware.
         - binary: the binary image of the firmware, which can be used for
@@ -657,7 +823,7 @@ extract-cmd -> cli.Command:
 extract invocation/cli.Invocation -> none:
   ui := invocation.cli.ui
 
-  input-path := invocation[OPTION-ENVELOPE]
+  input-path := require-envelope_ invocation
   envelope := Envelope.load input-path --ui=ui
 
   config-path := invocation["config"]
@@ -680,6 +846,30 @@ extract invocation/cli.Invocation -> none:
     extract-esp32 invocation envelope --config-encoded=config-encoded
   else if envelope.kind == Envelope.KIND-HOST:
     extract-host invocation envelope --config-encoded=config-encoded
+  else if envelope.kind == Envelope.KIND-EC618:
+    extract-ec618 invocation envelope --config-encoded=config-encoded
+  else if envelope.kind == Envelope.KIND-ZEPHYR:
+    if config-path: ui.abort "Zephyr firmware configuration is not supported yet."
+    binary := extract-binary-zephyr envelope
+    network := envelope.entries.get AR-ENTRY-ZEPHYR-NETWORK-BIN --if-absent=: null
+    format := invocation["format"]
+    if format == "binary":
+      if network: ui.abort "This envelope includes a network controller; use --format=tar."
+      write-file invocation[OPTION-OUTPUT] --ui=ui: it.write binary
+    else if format == "tar":
+      if not network: ui.abort "A two-core bundle requires a network controller."
+      firmware-zephyr.validate-nrf5340-controller network
+      layout := firmware-zephyr.Layout binary
+      validate-nrf5340-envelope-layout_ binary layout
+      manifest := firmware-nrf-flash.bundle-manifest binary network --scan-size=layout.extension-offset
+      write-file invocation[OPTION-OUTPUT] --ui=ui: |output|
+        writer := tar.Writer output
+        writer.add "manifest.json" (json.encode manifest)
+        writer.add "application.bin" binary
+        writer.add "network.bin" network
+        writer.close
+    else:
+      ui.abort "Zephyr supports binary or tar extraction."
   else:
     throw "unsupported kind: $(envelope.kind)"
 
@@ -860,6 +1050,139 @@ parse-flash-size_ flash-size-string/string --ui/cli.Ui -> int:
   if not flash-size-string.ends-with "MB":
     ui.abort "Unexpected flash size '$flash-size-string'."
   return (int.parse flash-size-string[..flash-size-string.size - 2]) * 1024 * 1024
+
+extract-ec618 -> none
+    invocation/cli.Invocation
+    envelope/Envelope
+    --config-encoded/ByteArray:
+  output-path := invocation[OPTION-OUTPUT]
+  ui := invocation.cli.ui
+
+  format := invocation["format"]
+  if format != "binary" and format != "ubjson" and format != "image":
+    ui.abort "Unsupported format for EC618 envelope: '$format'. Use 'binary', 'image' (binpkg), or 'ubjson'."
+
+  firmware-bin := extract-binary-ec618 envelope --config-encoded=config-encoded --ui=ui
+
+  if format == "image":
+    // Produce a .binpkg (the EC618 flashable format), including the CP
+    // (modem-core) zone when the envelope carries one.
+    cp := envelope.entries.get AR-ENTRY-EC618-CP-BIN
+    binpkg := convert-to-binpkg firmware-bin --cp=cp
+    write-file output-path --ui=ui: it.write binpkg
+    return
+
+  if format == "binary":
+    // The OTA payload: the active slot's CANONICAL firmware (table-first,
+    // [ size ][ table ][ VM body + extension ]) — the exact bytes firmware.map
+    // returns and the device FirmwareWriter consumes (relocate-on-write). This
+    // matches the standard contract where `extract --format binary` is the
+    // image that is OTA'd. The flashable whole-AP image is the 'image'/binpkg
+    // format.
+    reloc-table := envelope.entries.get AR-ENTRY-EC618-RELOC
+        --if-present=: SlotRelocTable.parse it
+        --if-absent=: ui.abort "EC618 envelope is missing its SRL3 relocation table."
+    output := firmware-ec618.canonical-firmware firmware-bin reloc-table
+    write-file output-path --ui=ui: it.write output
+    return
+
+  parts := firmware-ec618.parts firmware-bin
+  output := {
+    "parts"  : parts,
+    "binary" : firmware-bin,
+  }
+  write-file output-path --ui=ui: it.write (ubjson.encode output)
+
+extract-binary-zephyr envelope/Envelope -> ByteArray:
+  if envelope.word-size != 4: throw "Zephyr envelopes require 32-bit images"
+  entries := envelope.entries
+  if not entries.contains SYSTEM-CONTAINER-NAME: throw "Zephyr requires the system container"
+  binary := entries[AR-ENTRY-ZEPHYR-FIRMWARE-BIN]
+  layout := firmware-zephyr.Layout binary
+  if layout.sdk-uuid != (sdk-version-uuid --sdk-version=envelope.sdk-version):
+    throw "Zephyr native firmware SDK does not match envelope metadata"
+  flags := (get-flags envelope) or {:}
+  containers := [null]
+  image-names := {:}
+  names := []
+  entries.keys.do:
+    if it != SYSTEM-CONTAINER-NAME and is-container-name it: names.add it
+  names.add SYSTEM-CONTAINER-NAME
+  names.do: |name/string|
+    container-assets := entries.get "+$name"
+    content := entries[name]
+    if is-snapshot-bundle content:
+      if (SnapshotBundle content).sdk-version != envelope.sdk-version:
+        throw "Zephyr container '$name' uses a different SDK"
+    else:
+      if name == SYSTEM-CONTAINER-NAME: throw "Zephyr requires a system snapshot"
+      if firmware-zephyr.validate-relocatable content layout.sdk-uuid:
+        if entries.contains "+$name":
+          throw "Zephyr container '$name' already includes assets"
+        flags[name] = (flags.get name --if-absent=: 0) | IMAGE-FLAG-HAS-ASSETS
+    if name == SYSTEM-CONTAINER-NAME and not image-names.is-empty:
+      system-assets := container-assets ? (assets.decode container-assets) : {:}
+      system-assets["images"] = tison.encode image-names
+      container-assets = assets.encode system-assets
+    entry := extract-container name flags content
+        --word-size=4
+        --assets=container-assets
+    if name == SYSTEM-CONTAINER-NAME:
+      containers[0] = entry
+    else:
+      containers.add entry
+      image-names[name] = entry.id.to-byte-array
+  return firmware-zephyr.build-image binary containers
+
+extract-binary-ec618 envelope/Envelope --config-encoded/ByteArray --ui/cli.Ui -> ByteArray:
+  containers := []
+  entries := envelope.entries
+  properties := entries.get AR-ENTRY-PROPERTIES
+      --if-present=: json.decode it
+      --if-absent=: {:}
+  flags := get-flags envelope
+
+  has-system-image := entries.contains SYSTEM-CONTAINER-NAME
+  if has-system-image: containers.add null
+
+  non-system-images := {:}
+  entries.do: | name/string content/ByteArray |
+    if name == SYSTEM-CONTAINER-NAME or not is-container-name name:
+      continue.do
+    assets-data := entries.get "+$name"
+    entry := extract-container name flags content --assets=assets-data --word-size=envelope.word-size
+    containers.add entry
+    non-system-images[name] = entry.id.to-byte-array
+
+  if has-system-image:
+    name := SYSTEM-CONTAINER-NAME
+    content := entries[name]
+    system-assets := {:}
+    if not non-system-images.is-empty: system-assets["images"] = tison.encode non-system-images
+    assets-encoded := assets.encode system-assets
+    containers[0] = extract-container name flags content --assets=assets-encoded --word-size=envelope.word-size
+
+  firmware-bin := entries.get AR-ENTRY-EC618-FIRMWARE-BIN
+  if not firmware-bin:
+    throw "cannot find $AR-ENTRY-EC618-FIRMWARE-BIN entry in envelope '$envelope.path'"
+
+  system-uuid/Uuid? := null
+  if properties.contains "uuid":
+    system-uuid = Uuid.parse properties["uuid"] --if-error=(: null)
+  system-uuid = system-uuid or sdk-version-uuid --sdk-version=envelope.sdk-version
+
+  reloc-table := entries.get AR-ENTRY-EC618-RELOC
+      --if-present=: SlotRelocTable.parse it
+      --if-absent=: ui.abort "EC618 envelope is missing its SRL3 relocation table."
+  vm-data/ByteArray? := entries.get AR-ENTRY-EC618-VM-DATA
+
+  return firmware-ec618.build-image
+      --binary-input=firmware-bin
+      --containers=containers
+      --system-uuid=system-uuid
+      --config-encoded=config-encoded
+      --reloc-table=reloc-table
+      --vm-data=vm-data
 
 // The flash sizes (in MiB) that the ESP32 image header can encode. The index of
 // a size is the value stored in the high nibble of the 'spi_size' header byte.
@@ -1093,11 +1416,45 @@ find-esptool_ -> List:
       return ["python3", location.trim]
   throw "cannot find esptool"
 
+find-ectool_ -> string:
+  bin-extension := ?
+  bin-name := system.program-path
+  if platform == system.PLATFORM-WINDOWS:
+    bin-name = bin-name.replace --all "\\" "/"
+    bin-extension = ".exe"
+  else:
+    bin-extension = ""
+
+  if ectool-path := os.env.get "ECTOOL_PATH":
+    return ectool-path
+
+  // Look next to the firmware binary.
+  list := bin-name.split "/"
+  dir := list[..list.size - 1].join "/"
+  if dir != "":
+    ectool := "$dir/ectool$bin-extension"
+    if file.is-file ectool: return ectool
+    // Also look in third_party/ectool/.
+    ectool = "$dir/../third_party/ectool/ectool$bin-extension"
+    if file.is-file ectool: return ectool
+
+  // Try to find ectool in PATH.
+  ectool := "ectool$bin-extension"
+  if platform != system.PLATFORM-WINDOWS:
+    location := pipe.backticks "/bin/sh" "-c" "command -v $ectool || true"
+    if location.trim != "": return location.trim
+  else:
+    catch:
+      pipe.backticks ectool "--help"
+      return ectool
+  throw "cannot find ectool"
+
 tool-cmd -> cli.Command:
   return cli.Command "tool"
       --help="Provides information about used external tools."
       --subcommands=[
         esptool-cmd,
+        ectool-cmd,
       ]
 
 esptool-cmd -> cli.Command:
@@ -1123,6 +1480,23 @@ esptool invocation/cli.Invocation -> none:
   else:
     ui.emit --result "$command\n$version"
 
+ectool-cmd -> cli.Command:
+  return cli.Command "ectool"
+      --help="Prints the path of the found ectool."
+      --examples=[
+        cli.Example "Print the path of the found ectool."
+            --arguments="-e ignored-envelope",
+      ]
+      --run=:: ectool-info it
+
+ectool-info invocation/cli.Invocation -> none:
+  ui := invocation.cli.ui
+  ectool := find-ectool_
+  if ui.wants-structured:
+    ui.emit --result {"command": ectool}
+  else:
+    ui.emit --result "Command: $ectool"
+
 flash-cmd -> cli.Command:
   return cli.Command "flash"
       --help="""
@@ -1141,14 +1515,17 @@ flash-cmd -> cli.Command:
           Uses Espressif's esptool.py to flash the image. Use
           'ESPTOOL_PATH' to specify the path to the esptool.py script if you don't
           want to use the bundled version.
+
+          nRF5340 firmware is flashed with OpenOCD. Supply an envelope, or a raw
+          application binary or two-core TAR bundle through --binary. Use --port
+          to capture the optional serial console.
           """
-      --options=[
+      --options=([
         cli.OptionPath "config",
         cli.OptionPath "port"
-            --short-name="p"
-            --required,
+            --short-name="p",
         cli.OptionInt "baud"
-            --default=921600,
+            --help="Serial speed. Defaults to 921600 for ESP32 and 115200 for the nRF5340 console.",
         cli.OptionEnum "chip" ["esp32", "esp32c3", "esp32c6", "esp32p4", "esp32s2", "esp32s3"]
             --hidden
             --help="Deprecated. Don't use this option.",
@@ -1159,14 +1536,14 @@ flash-cmd -> cli.Command:
             --multi,
         cli.OptionPath "partitions"
             --help="Override the partition table.",
-      ]
+      ] + (firmware-nrf-cli.flash-options))
       --run=:: flash it
 
 flash invocation/cli.Invocation -> none:
   input-path := invocation[OPTION-ENVELOPE]
   config-path := invocation["config"]
   port := invocation["port"]
-  baud := invocation["baud"]
+  baud := invocation["baud"] or 921600
   partition-table-path := invocation["partitions"]
 
   ui := invocation.cli.ui
@@ -1174,15 +1551,44 @@ flash invocation/cli.Invocation -> none:
   if invocation["chip"]:
     ui.emit --warning "The 'chip' option is deprecated and should not be used."
 
-  envelope := Envelope.load input-path --ui=ui
+  if binary-path := invocation["binary"]:
+    if input-path: ui.abort "Choose either --envelope or --binary."
+    exception := catch:
+      images := firmware-nrf-flash.FlashImages.from-files binary-path --network-path=invocation["network-image"]
+      firmware-nrf-cli.flash-firmware invocation images
+    if exception: ui.abort "$exception"
+    return
+  if invocation["network-image"]: ui.abort "--network-image requires --binary."
+  envelope := Envelope.load (require-envelope_ invocation) --ui=ui
+
+  if envelope.kind == Envelope.KIND-ZEPHYR:
+    exception := catch:
+      binary := extract-binary-zephyr envelope
+      layout := firmware-zephyr.Layout binary
+      validate-nrf5340-envelope-layout_ binary layout
+      network := envelope.entries.get AR-ENTRY-ZEPHYR-NETWORK-BIN
+      images := firmware-nrf-flash.FlashImages binary --network=network --scan-size=layout.extension-offset
+      firmware-nrf-cli.flash-firmware invocation images
+    if exception: ui.abort "$exception"
+    return
+
+  if not port: ui.abort "Missing required option '--port'."
+
+  if envelope.kind == Envelope.KIND-EC618:
+    flash-ec618 invocation envelope
+    return
 
   if envelope.kind != Envelope.KIND-ESP32:
-    ui.abort "Only ESP32 envelopes can be flashed."
+    ui.abort "Only ESP32, EC618 and nRF5340 envelopes can be flashed."
 
   if platform != system.PLATFORM-WINDOWS:
     stat := file.stat port
     if not stat or stat[file.ST-TYPE] != file.CHARACTER-DEVICE:
       throw "cannot open port '$port'"
+
+  // Resolve the external tool before building the image or creating temporary
+  // partition files, so a missing esptool fails without leaving file output.
+  esptool := find-esptool_
 
   config-encoded := ByteArray 0
   if config-path:
@@ -1201,7 +1607,6 @@ flash invocation/cli.Invocation -> none:
             partition-args.add "0x$(%x offset)"
             partition-args.add tmp-file
 
-          esptool := find-esptool_
           esptool-major := esptool-major-version_ esptool
           if not esptool-major:
             ui.abort "Could not determine the esptool version."
@@ -1222,7 +1627,6 @@ flash invocation/cli.Invocation -> none:
               ui.abort "The partition table needs $(required-flash-size / 0x100000)MB of flash, but the device only has $(detected-flash-size / 0x100000)MB."
             if not detected-flash-size:
               ui.emit --warning "Could not determine the device's flash size; skipping the flash-size check."
-
           before-args := flashing["extra_esptool_args"]["before"]
           after-args := flashing["extra_esptool_args"]["after"]
           write-flash-args := flashing["write_flash_args"]
@@ -1246,6 +1650,72 @@ flash invocation/cli.Invocation -> none:
           if code != 0: exit 1
         finally:
           directory.rmdir --recursive tmp
+
+flash-ec618 invocation/cli.Invocation envelope/Envelope -> none:
+  ui := invocation.cli.ui
+  config-path := invocation["config"]
+  port := invocation["port"]
+
+  // Resolve the external tool before building the image or creating the
+  // temporary binpkg, so a missing ectool fails without leaving file output.
+  ectool := find-ectool_
+
+  config-encoded := ByteArray 0
+  if config-path:
+    config-encoded = read-file config-path --ui=ui
+    exception := catch: ubjson.decode config-encoded
+    if exception: config-encoded = ubjson.encode (json.decode config-encoded)
+
+  firmware-bin := extract-binary-ec618 envelope --config-encoded=config-encoded --ui=ui
+
+  // Program the CP (modem-core) image when the envelope carries one. A CP
+  // that does not match the AP PLAT resets the chip a few seconds after the
+  // modem is enabled, so flashing the matching CP is the default.
+  // TODO(florian): add a command-line flag to skip the CP burn (e.g. for
+  // faster iteration when the CP is known to already match).
+  cp := envelope.entries.get AR-ENTRY-EC618-CP-BIN
+  burn-cp := cp ? "y" : "n"
+
+  binpkg := convert-to-binpkg firmware-bin --cp=cp
+  tmp := directory.mkdtemp "/tmp/toit-flash-"
+  try:
+    binpkg-path := "$tmp/toit.binpkg"
+    write-file binpkg-path --ui=ui: it.write binpkg
+
+    code := pipe.run-program [ectool, "burn", "--burn_bl", "n", "--burn_cp", burn-cp, "-f", binpkg-path]
+    if code != 0: exit 1
+  finally:
+    directory.rmdir --recursive tmp
+
+/**
+Builds one .binpkg zone record: a 364-byte image header followed by the
+zone's data.
+
+The image header carries the application $name at offset 0, the data size
+at offset 76, and the subsystem identifier ($subsystem, e.g. "AP" or "CP")
+at offset 336. ectool burns each zone to a fixed address derived from the
+subsystem, so the other header fields can stay zero.
+*/
+binpkg-zone --name/string --subsystem/string data/ByteArray -> ByteArray:
+  IMAGE-HEADER-SIZE ::= 364
+  image-header := ByteArray IMAGE-HEADER-SIZE
+  image-header.replace 0 name.to-byte-array
+  LITTLE-ENDIAN.put-uint32 image-header 76 data.size
+  image-header.replace 336 subsystem.to-byte-array
+  return image-header + data
+
+/**
+Converts a raw AP firmware binary to .binpkg format, optionally appending
+a CP (modem-core) zone.
+
+The binpkg format is a 52-byte (zero-filled) file header followed by one
+or more zones, each a 364-byte image header plus the zone's data.
+*/
+convert-to-binpkg firmware-bin/ByteArray --cp/ByteArray?=null --app-name/string="toit" -> ByteArray:
+  BINPKG-HEADER-SIZE ::= 52
+  result := (ByteArray BINPKG-HEADER-SIZE) + (binpkg-zone --name=app-name --subsystem="AP" firmware-bin)
+  if cp: result += binpkg-zone --name="cp" --subsystem="CP" cp
+  return result
 
 get-flags envelope/Envelope -> Map?:
   properties := envelope.entries.get AR-ENTRY-PROPERTIES
@@ -1326,7 +1796,7 @@ extract-container -> ContainerEntry
   return ContainerEntry header.id name relocatable --flags=flag-bits --assets=assets --word-size=word-size
 
 update-envelope invocation/cli.Invocation [block] -> none:
-  input-path := invocation[OPTION-ENVELOPE]
+  input-path := require-envelope_ invocation
   output-path := invocation[OPTION-OUTPUT]
   if not output-path: output-path = input-path
 
@@ -1394,12 +1864,11 @@ extract-binary-content -> ByteArray
   reserved := 1024 - config-encoded.size
   if reserved > 0: extension += ByteArray reserved
 
-  // This is a pretty serious padding up. We do it to guarantee
-  // that segments that follow this one do not change their
-  // alignment within the individual flash pages, which seems
-  // to be a requirement. It might be possible to get away with
-  // less padding somehow.
-  extension = pad extension 64 * 1024
+  // Segment data must be word aligned. The flash-mapped segments that
+  // follow keep their alignment within the flash pages because the
+  // binary lays out its segments again (see $Esp32Binary.patch-extend-drom),
+  // so there is no need to pad to a full flash page.
+  extension = pad extension 4
   free-size := extension.size - used-size
 
   // Update the extension header.
@@ -1428,7 +1897,7 @@ show-cmd -> cli.Command:
       --run=:: show it
 
 show invocation/cli.Invocation -> none:
-  input-path := invocation[OPTION-ENVELOPE]
+  input-path := require-envelope_ invocation
   output-path := invocation["output"]
   output-format := invocation["output-format"]
   show-all := invocation["all"]
@@ -1436,9 +1905,17 @@ show invocation/cli.Invocation -> none:
   ui := invocation.cli.ui
 
   envelope := Envelope.load input-path --ui=ui
-  kind-string := envelope.kind == Envelope.KIND-ESP32
-      ? Envelope.KIND-STRING-ESP32
-      : Envelope.KIND-STRING-HOST
+  kind-string := ?
+  if envelope.kind == Envelope.KIND-ESP32:
+    kind-string = Envelope.KIND-STRING-ESP32
+  else if envelope.kind == Envelope.KIND-EC618:
+    kind-string = Envelope.KIND-STRING-EC618
+  else if envelope.kind == Envelope.KIND-HOST:
+    kind-string = Envelope.KIND-STRING-HOST
+  else if envelope.kind == Envelope.KIND-ZEPHYR:
+    kind-string = Envelope.KIND-STRING-ZEPHYR
+  else:
+    unreachable
 
   result := {
     "envelope-format-version": envelope.version_,
@@ -1525,9 +2002,14 @@ class Envelope:
 
   static KIND-ESP32 ::= 0
   static KIND-HOST  ::= 1
+  static KIND-EC618 ::= 2
+  // 3 and 4 are used by the pending RP2350 and RP2040 ports.
+  static KIND-ZEPHYR ::= 5
 
   static KIND-STRING-ESP32 ::= "esp32"
   static KIND-STRING-HOST  ::= "host"
+  static KIND-STRING-EC618 ::= "ec618"
+  static KIND-STRING-ZEPHYR ::= "zephyr"
 
   static INFO-ENTRY-MARKER-OFFSET   ::= 0
   static INFO-ENTRY-VERSION-OFFSET  ::= 4
@@ -1559,6 +2041,10 @@ class Envelope:
             kind = KIND-ESP32
           else if kind-string == KIND-STRING-HOST:
             kind = KIND-HOST
+          else if kind-string == KIND-STRING-EC618:
+            kind = KIND-EC618
+          else if kind-string == KIND-STRING-ZEPHYR:
+            kind = KIND-ZEPHYR
           else:
             throw "unsupported kind: $kind-string"
           word-size = metadata[META-WORD-SIZE]
@@ -1566,9 +2052,22 @@ class Envelope:
           entries[file.name] = file.content
     if version_ == -1: throw "cannot open envelope - missing info entry"
     if sdk-version == "": throw "cannot open envelope - missing or corrupt metadata entry"
+    if kind == KIND-ZEPHYR:
+      if (version_ != ENVELOPE-FORMAT-VERSION-ZEPHYR and
+          version_ != ENVELOPE-FORMAT-VERSION-ZEPHYR-NRF5340) or word-size != 4:
+        throw "Invalid Zephyr envelope version or word size"
+      if (entries.contains AR-ENTRY-ZEPHYR-NETWORK-BIN) !=
+          (version_ == ENVELOPE-FORMAT-VERSION-ZEPHYR-NRF5340):
+        throw "Zephyr envelope version and controller contents disagree"
 
   constructor.create .entries --.sdk-version --.kind --.word-size:
-    version_ = ENVELOPE-FORMAT-VERSION
+    version_ = ENVELOPE-FORMAT-VERSION-ESP32-HOST
+    if kind == KIND-EC618:
+      version_ = ENVELOPE-FORMAT-VERSION-EC618
+    else if kind == KIND-ZEPHYR:
+      version_ = ENVELOPE-FORMAT-VERSION-ZEPHYR
+      if entries.contains AR-ENTRY-ZEPHYR-NETWORK-BIN:
+        version_ = ENVELOPE-FORMAT-VERSION-ZEPHYR-NRF5340
 
   store path/string --ui/cli.Ui -> none:
     write-file path --ui=ui: | writer/io.Writer |
@@ -1585,6 +2084,10 @@ class Envelope:
         kind-string = KIND-STRING-ESP32
       else if kind == KIND-HOST:
         kind-string = KIND-STRING-HOST
+      else if kind == KIND-EC618:
+        kind-string = KIND-STRING-EC618
+      else if kind == KIND-ZEPHYR:
+        kind-string = KIND-STRING-ZEPHYR
       else:
         throw "unsupported kind: $(kind)"
 
@@ -1606,8 +2109,11 @@ class Envelope:
     version := LITTLE-ENDIAN.uint32 info 4
     if marker != MARKER:
       throw "cannot open envelope - malformed"
-    if version != ENVELOPE-FORMAT-VERSION:
-      throw "cannot open envelope - expected version $ENVELOPE-FORMAT-VERSION, was $version"
+    if version != ENVELOPE-FORMAT-VERSION-ESP32-HOST and
+        version != ENVELOPE-FORMAT-VERSION-EC618 and
+        version != ENVELOPE-FORMAT-VERSION-ZEPHYR and
+        version != ENVELOPE-FORMAT-VERSION-ZEPHYR-NRF5340:
+      throw "cannot open envelope - unsupported version $version"
     return version
 
 class RelocationInformation:
@@ -1675,7 +2181,7 @@ class RelocationInformation:
 ceil_ x/int y/int -> int:
   return (x + y - 1) / y
 
-class ContainerEntry:
+class ContainerEntry implements firmware-ec618.Container firmware-zephyr.Container:
   id/Uuid
   name/string
   flags/int
@@ -1800,35 +2306,51 @@ for more details on the format.
 interface AddressMap:
   drom-map-start -> int
   drom-map-end -> int
+  irom-map-start -> int
+  irom-map-end -> int
 
-// See <<chiptype>/include/soc/soc.h for these constants.
+// See <chiptype>/include/soc/soc.h for these constants.
 // drom-map-start is the constant SOC_DROM_LOW.
 // drom-map-end is the constant SOC_DROM_HIGH.
+// irom-map-start is the constant SOC_IROM_LOW.
+// irom-map-end is the constant SOC_IROM_HIGH.
 class Esp32AddressMap implements AddressMap:
   drom-map-start ::= 0x3f400000
   drom-map-end   ::= 0x3f800000
+  irom-map-start ::= 0x400d0000
+  irom-map-end   ::= 0x40400000
 
 class Esp32C3AddressMap implements AddressMap:
   drom-map-start ::= 0x3c000000
   drom-map-end   ::= 0x3c800000
+  irom-map-start ::= 0x42000000
+  irom-map-end   ::= 0x42800000
 
 class Esp32C6AddressMap implements AddressMap:
-  // TODO(florian): the DROM map is dependent on SOC_MMU_PAGE_SIZE which
+  // TODO(florian): the DROM/IROM map is dependent on SOC_MMU_PAGE_SIZE which
   // can be configured through sdkconfig.
   drom-map-start ::= 0x42000000
   drom-map-end   ::= 0x43000000
+  irom-map-start ::= 0x42000000
+  irom-map-end   ::= 0x43000000
 
 class Esp32P4AddressMap implements AddressMap:
   drom-map-start ::= 0x40000000
   drom-map-end   ::= 0x44000000
+  irom-map-start ::= 0x40000000
+  irom-map-end   ::= 0x44000000
 
 class Esp32S2AddressMap implements AddressMap:
   drom-map-start ::= 0x3f000000
   drom-map-end   ::= 0x3ff80000
+  irom-map-start ::= 0x40080000
+  irom-map-end   ::= 0x40800000
 
 class Esp32S3AddressMap implements AddressMap:
   drom-map-start ::= 0x3c000000
   drom-map-end   ::= 0x3e000000
+  irom-map-start ::= 0x42000000
+  irom-map-end   ::= 0x44000000
 
 class Esp32Binary:
   static MAGIC-OFFSET_         ::= 0
@@ -1837,6 +2359,8 @@ class Esp32Binary:
   static CHIP-ID-OFFSET_       ::= 12
   static HASH-APPENDED-OFFSET_ ::= 23
   static HEADER-SIZE_          ::= 24
+  static MAX-SEGMENTS_         ::= 16  // ESP_IMAGE_MAX_SEGMENTS.
+  static MMU-PAGE-SIZE_        ::= 0x10000
 
   static ESP-IMAGE-HEADER-MAGIC_ ::= 0xe9
   static ESP-CHECKSUM-MAGIC_     ::= 0xef
@@ -1870,7 +2394,7 @@ class Esp32Binary:
   }
 
   header_/ByteArray
-  segments_/List
+  segments_/List := ?
   chip-id_/int
   address-map_/AddressMap
 
@@ -1969,13 +2493,13 @@ class Esp32Binary:
     return drom.address + drom.size
 
   patch-extend-drom system-uuid/Uuid table-address/int bits/ByteArray -> none:
-    if (bits.size & 0xffff) != 0: throw "cannot extend with partial flash pages (64KB)"
+    if (bits.size & 3) != 0: throw "cannot extend with unaligned data"
     // We look for the last DROM segment, because it will grow into
     // unused virtual memory, so we can extend that without relocating
     // other segments (which we don't know how to).
     drom := find-last-drom-segment_
     if not drom: throw "cannot append to non-existing DROM segment"
-    transform-drom-segment_ drom: | segment/ByteArray |
+    transform-drom-segment_ drom --extended=drom.address --unextended-size=drom.size: | segment/ByteArray |
       patch-details-esp32 segment system-uuid table-address
       segment + bits
 
@@ -2001,30 +2525,142 @@ class Esp32Binary:
     free := LITTLE-ENDIAN.uint32 drom.bits unextended-size + 8
     return [unextended-size, used, free]
 
-  transform-drom-segment_ drom/Esp32BinarySegment [block] -> none:
+  transform-drom-segment_ drom/Esp32BinarySegment --extended/int?=null --unextended-size/int?=null [block] -> none:
     // Run through all the segments and transform the DROM one.
-    // All segments following that must be displaced in flash if
-    // the DROM segment changed size.
-    displacement := 0
-    segments_.size.repeat:
-      segment/Esp32BinarySegment := segments_[it]
-      if segment == drom:
-        bits := segment.bits
-        size-before := bits.size
-        transformed := block.call bits
-        size-after := transformed.size
-        segments_[it] = Esp32BinarySegment transformed
-            --offset=segment.offset
-            --address=segment.address
-        displacement = size-after - size-before
-      else if displacement != 0:
-        segments_[it] = Esp32BinarySegment segment.bits
-            --offset=segment.offset + displacement
-            --address=segment.address
+    // If the DROM segment changed size, the segments that follow
+    // it must be laid out again.
+    transformed := block.call drom.bits
+    if transformed.size == drom.size:
+      index := segments_.index-of drom
+      segments_[index] = Esp32BinarySegment transformed
+          --offset=drom.offset
+          --address=drom.address
+      return
+    segments := segments_.map: | segment/Esp32BinarySegment |
+      segment == drom
+          ? Esp32BinarySegment transformed --offset=0 --address=drom.address
+          : segment
+    lay-out_ segments --extended=extended --unextended-size=unextended-size
+
+  is-flash-mapped_ address/int -> bool:
+    return (address-map_.drom-map-start <= address < address-map_.drom-map-end) or
+        (address-map_.irom-map-start <= address < address-map_.irom-map-end)
+
+  static pad-extended-drom_ bits/ByteArray extra/int --unextended-size/int? -> ByteArray:
+    padded := bits + (ByteArray extra)
+    if unextended-size and bits.size - unextended-size >= 5 * 4:
+      marker := LITTLE-ENDIAN.uint32 padded unextended-size
+      if marker == 0x98dfc301:
+        checksum := 0
+        5.repeat: checksum ^= LITTLE-ENDIAN.uint32 padded unextended-size + 4 * it
+        if checksum == 0xb3147ee9:
+          used := LITTLE-ENDIAN.uint32 padded unextended-size + 4
+          free := LITTLE-ENDIAN.uint32 padded unextended-size + 8
+          if unextended-size + used + free == bits.size:
+            new-free := free + extra
+            old-checksum := LITTLE-ENDIAN.uint32 padded unextended-size + 16
+            new-checksum := old-checksum ^ free ^ new-free
+            LITTLE-ENDIAN.put-uint32 padded (unextended-size + 8) new-free
+            LITTLE-ENDIAN.put-uint32 padded (unextended-size + 16) new-checksum
+    return padded
+
+  /**
+  Assigns new flash offsets to the given $segments.
+
+  The flash-mapped segments (DROM and IROM) keep their order and are placed at
+    the first offset that has the right alignment within a flash page. The gaps
+    in front of them are filled with the RAM-loaded segments, which are split
+    where necessary. This is what esptool does when it builds the image, and it
+    means that the image only grows by the bytes that are added to a segment,
+    instead of by whole flash pages.
+
+  Pre-existing zero-address padding segments are discarded and regenerated only
+    where needed.
+
+  If $extended is not null, the segment loaded at $extended is the DROM segment
+    that was extended. Its end is only followed by unused bytes, so it may be
+    padded when a gap is too small to hold a segment. If $unextended-size is
+    also given and the extension starts with a valid DROM extension header, its
+    free size and checksum are updated to cover the added padding.
+  */
+  lay-out_ segments/List --extended/int?=null --unextended-size/int?=null -> none:
+    pending := []  // The RAM-loaded segments. Adjacent ones are merged.
+    fixed := []    // The flash-mapped segments.
+    segments.do: | segment/Esp32BinarySegment |
+      if segment.address == 0:
+        // Discard pre-existing padding segments; fresh ones are added below
+        // if a gap cannot be filled with RAM-loaded segments.
+        continue.do
+      else if is-flash-mapped_ segment.address:
+        fixed.add segment
+      else if not pending.is-empty and pending.last.address + pending.last.size == segment.address:
+        last/Esp32BinarySegment := pending.last
+        pending[pending.size - 1] = Esp32BinarySegment (last.bits + segment.bits)
+            --offset=0
+            --address=last.address
+      else:
+        pending.add segment
+
+    result := []
+    offset := HEADER-SIZE_
+    add := : | bits/ByteArray address/int |
+      segment := Esp32BinarySegment bits --offset=offset --address=address
+      result.add segment
+      offset = segment.end
+
+    fixed.do: | segment/Esp32BinarySegment |
+      data-offset := offset + Esp32BinarySegment.HEADER-SIZE_
+      gap := (segment.address - data-offset) % MMU-PAGE-SIZE_
+      if gap < 0: gap += MMU-PAGE-SIZE_
+      if gap == 4 or gap == 8:
+        // The gap cannot hold a segment with its header.
+        if extended and not result.is-empty and result.last.address == extended:
+          last/Esp32BinarySegment := result.last
+          result.resize result.size - 1
+          offset = last.offset
+          padded := pad-extended-drom_ last.bits gap --unextended-size=unextended-size
+          add.call padded last.address
+          gap = 0
+        else:
+          gap += MMU-PAGE-SIZE_
+      // Prefer whole segments, in their original order.
+      index := 0
+      while index < pending.size and gap > 0:
+        candidate/Esp32BinarySegment := pending[index]
+        rest := gap - Esp32BinarySegment.HEADER-SIZE_ - candidate.size
+        if rest == 0 or rest >= Esp32BinarySegment.HEADER-SIZE_ + 4:
+          add.call candidate.bits candidate.address
+          pending.remove --at=index
+          gap = rest
+        else:
+          index++
+      if gap > 0:
+        // Split the first segment that is big enough.
+        size := gap - Esp32BinarySegment.HEADER-SIZE_
+        index = -1
+        pending.size.repeat:
+          if index < 0 and pending[it].size > size: index = it
+        if index >= 0:
+          candidate/Esp32BinarySegment := pending[index]
+          add.call candidate.bits[..size] candidate.address
+          pending[index] = Esp32BinarySegment candidate.bits[size..]
+              --offset=0
+              --address=candidate.address + size
+        else:
+          // Not enough RAM-loaded data. The bootloader skips segments
+          // with a load address of zero.
+          add.call (ByteArray size) 0
+      add.call segment.bits segment.address
+
+    pending.do: | segment/Esp32BinarySegment |
+      add.call segment.bits segment.address
+    if result.size > MAX-SEGMENTS_:
+      throw "too many segments: $result.size"
+    segments_ = result
+    header_[SEGMENT-COUNT-OFFSET_] = result.size
 
   find-last-drom-segment_ -> Esp32BinarySegment?:
     last := null
-    address-map/AddressMap? := CHIP-ADDRESS-MAPS_.get chip-id_
     segments_.do: | segment/Esp32BinarySegment |
       address := segment.address
       if not address-map_.drom-map-start <= address < address-map_.drom-map-end: continue.do
@@ -2079,10 +2715,6 @@ class Esp32BinarySegment:
   stringify -> string:
     return "len 0x$(%05x size) load 0x$(%08x address) file_offs 0x$(%08x offset)"
 
-IMAGE-DATA-MAGIC-1 ::= 0x7017da7a
-IMAGE-DETAILS-SIZE ::= 4 + Uuid.SIZE
-IMAGE-DATA-MAGIC-2 ::= 0x00c09f19
-
 // The DROM segment contains a section where we patch in the image details.
 patch-details-esp32 bits/ByteArray unique-id/Uuid table-address/int -> none:
   // Patch the binary at the offset we compute by searching for
@@ -2099,13 +2731,4 @@ patch-details-esp32 bits/ByteArray unique-id/Uuid table-address/int -> none:
 // The exact location of this area can depend on a future SDK version
 // so we don't know it exactly.
 find-details-offset-esp32 bits/ByteArray -> int:
-  limit := bits.size - IMAGE-DETAILS-SIZE
-  for offset := 0; offset < limit; offset += WORD-SIZE-ESP32:
-    word-1 := LITTLE-ENDIAN.uint32 bits offset
-    if word-1 != IMAGE-DATA-MAGIC-1: continue
-    candidate := offset + WORD-SIZE-ESP32
-    word-2 := LITTLE-ENDIAN.uint32 bits candidate + IMAGE-DETAILS-SIZE
-    if word-2 == IMAGE-DATA-MAGIC-2: return candidate
-  // No magic numbers were found so the image is from a legacy SDK that has the
-  // image details at a fixed offset.
-  throw "cannot find magic marker in binary file"
+  return image-details.find-offset bits --word-size=WORD-SIZE-ESP32

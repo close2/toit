@@ -847,7 +847,8 @@ static LockFileContent parse_lock_file(const std::string& lock_file_path,
         } else if (str[0] != '^') {
           diagnostics->report_error(range, "SDK constraint must be of form '^version': '%s'", str.c_str());
         } else {
-          semver_t _;
+          semver_t _ = {};
+          Defer free_version { [&] { semver_free(&_); } };
           int semver_status = semver_parse(&str.c_str()[1], &_);
           if (semver_status != 0) {
             diagnostics->report_error(range, "Invalid SDK constraint: '%s'", str.c_str());
@@ -1054,7 +1055,7 @@ PackageLock PackageLock::read(const std::string& lock_file_path,
     path_builder.join(LOCAL_PACKAGE_DIR);
     path_builder.canonicalize();
 
-    builder.add(path_builder.strdup());
+    builder.add(Zone::current()->strdup(path_builder.c_str()));
 
     // Add the other package caches as fallbacks.
     builder.add(fs->package_cache_paths());
@@ -1128,6 +1129,15 @@ PackageLock PackageLock::read(const std::string& lock_file_path,
       // The entry_path is always with slashes.
       auto entry_path = entry.path.c_str();
       char* localized = FilesystemLocal::to_local_path(entry_path);
+      // The package tool writes absolute Windows paths with a leading
+      // slash ('/c:/foo'), which the local Windows filesystem doesn't
+      // consider absolute. Drop the slash in that case.
+      if (entry_path[0] == '/' &&
+          !fs->is_absolute(localized) &&
+          fs->is_absolute(localized + 1)) {
+        entry_path++;
+        memmove(localized, localized + 1, strlen(localized));
+      }
       if (!fs->is_absolute(localized)) {
         // TODO(florian): this is not correct for Windows paths that are drive-relative: '\foo'.
         builder.add(package_lock_dir);

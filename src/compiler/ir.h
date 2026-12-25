@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include "zone.h"
+
 #include "list.h"
 #include "token.h"
 #include "sources.h"
@@ -1090,6 +1092,7 @@ class Builtin : public Node {
     EXIT,
     INVOKE_LAMBDA,
     YIELD,
+    RESET,
     DEEP_SLEEP,
     STORE_GLOBAL,
     LOAD_GLOBAL,
@@ -1103,21 +1106,23 @@ class Builtin : public Node {
 
   static Builtin* resolve(Symbol id) {
     if (id == Symbols::__throw__) {
-      return _new Builtin(THROW);
+      return zone_new<Builtin>(THROW);
     } else if (id == Symbols::__exit__) {
-      return _new Builtin(EXIT);
+      return zone_new<Builtin>(EXIT);
     } else if (id == Symbols::__invoke_lambda__) {
-      return _new Builtin(INVOKE_LAMBDA);
+      return zone_new<Builtin>(INVOKE_LAMBDA);
     } else if (id == Symbols::__yield__) {
-      return _new Builtin(YIELD);
+      return zone_new<Builtin>(YIELD);
+    } else if (id == Symbols::__reset__) {
+      return zone_new<Builtin>(RESET);
     } else if (id == Symbols::__deep_sleep__) {
-      return _new Builtin(DEEP_SLEEP);
+      return zone_new<Builtin>(DEEP_SLEEP);
     } else if (id == Symbols::__store_global_with_id__) {
-      return _new Builtin(STORE_GLOBAL);
+      return zone_new<Builtin>(STORE_GLOBAL);
     } else if (id == Symbols::__load_global_with_id__) {
-      return _new Builtin(LOAD_GLOBAL);
+      return zone_new<Builtin>(LOAD_GLOBAL);
     } else if (id == Symbols::__invoke_initializer__) {
-      return _new Builtin(INVOKE_INITIALIZER);
+      return zone_new<Builtin>(INVOKE_INITIALIZER);
     }
     // The identical builtin is recognized by the static call resolver
     // and the global-id builtin isn't accessible from userspace.
@@ -1142,6 +1147,7 @@ class Builtin : public Node {
         return 1;
 
       case YIELD:
+      case RESET:
         return 0;
     }
     UNREACHABLE();
@@ -1370,6 +1376,15 @@ class Local : public Node {
 
   virtual bool has_explicit_type() const { return has_explicit_type_; }
 
+  /// Whether the type also holds at runtime. Explicit types are checked.
+  /// An inferred type (`x := b.m`) is whatever type the compiler computed
+  /// for the right-hand side, which can be wrong: an overriding method can
+  /// return a different type than the method it overrides.
+  virtual bool has_guaranteed_type() const {
+    return has_explicit_type_ || (has_guaranteed_inferred_type_ && is_effectively_final());
+  }
+  void mark_guaranteed_inferred_type() { has_guaranteed_inferred_type_ = true; }
+
   // The index is required for bytecode generation.
   // The index for parameters is fixed, whereas the one for locals is set
   // during bytecode emission.
@@ -1398,6 +1413,7 @@ class Local : public Node {
   bool is_effectively_final_loop_variable_ = false;
   bool is_block_;
   bool has_explicit_type_;
+  bool has_guaranteed_inferred_type_ = false;
   bool is_captured_ = false;
   Type type_;
 
@@ -1512,6 +1528,7 @@ class CapturedLocal : public Parameter {
 
   bool is_block() const { return captured_->is_block(); }
   bool has_explicit_type() const { return captured_->has_explicit_type(); }
+  bool has_guaranteed_type() const { return captured_->has_guaranteed_type(); }
   Type type() const { return captured_->type(); }
 
   Local* local() const { return captured_; }

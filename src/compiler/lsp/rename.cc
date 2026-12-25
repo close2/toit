@@ -13,6 +13,8 @@
 // The license can be found in the file `LICENSE` in the top level
 // directory of this repository.
 
+#include "../zone.h"
+
 #include "rename.h"
 #include "../ast.h"
 #include "../ir.h"
@@ -44,9 +46,14 @@ static Source* source_for_range(const Source::Range& range,
   return source_manager->source_for_position(range.from());
 }
 
+// Returns whether the text of the range is exactly the expected name.
+// With allow_prefix, `prefix.Name` matches as well; the visitor trims
+// emitted ranges to the name's length, so such a range yields exactly
+// the name.
 static bool range_matches_name(const Source::Range& range,
                                const char* expected,
-                               SourceManager* source_manager) {
+                               SourceManager* source_manager,
+                               bool allow_prefix = false) {
   if (!range.is_valid() || expected == null) return false;
   auto* source = source_manager->source_for_position(range.from());
   if (source == null) return false;
@@ -57,10 +64,15 @@ static bool range_matches_name(const Source::Range& range,
 
   const uint8* text = source->text();
   int expected_len = static_cast<int>(strlen(expected));
-  if ((to - from) != expected_len) return false;
+  int name_from = to - expected_len;
+  if (name_from < from) return false;
+  if (name_from != from) {
+    if (!allow_prefix) return false;
+    if (static_cast<char>(text[name_from - 1]) != '.') return false;
+  }
 
   for (int i = 0; i < expected_len; i++) {
-    char actual = static_cast<char>(text[from + i]);
+    char actual = static_cast<char>(text[name_from + i]);
     char wanted = expected[i];
     if (actual == wanted) continue;
     if ((actual == '_' && wanted == '-') || (actual == '-' && wanted == '_')) continue;
@@ -69,12 +81,19 @@ static bool range_matches_name(const Source::Range& range,
   return true;
 }
 
+// Returns the range of the name in an assignment target or member access.
+static Source::Range name_range(ast::Node* node) {
+  if (node->is_Dot()) return node->as_Dot()->name()->selection_range();
+  return node->selection_range();
+}
+
 static Source::Range class_reference_range(ast::Expression* expression) {
   if (expression == null) return Source::Range::invalid();
-  if (expression->is_Dot()) {
-    return expression->as_Dot()->name()->selection_range();
+  // `Foo?` wraps the type; the reference is the inner name.
+  if (expression->is_Nullable()) {
+    return class_reference_range(expression->as_Nullable()->type());
   }
-  return expression->selection_range();
+  return name_range(expression);
 }
 
 // Returns whether the method is an unnamed constructor or factory.
@@ -158,11 +177,15 @@ class FindReferencesVisitor : public ir::TraversingVisitor {
   void visit_CallStatic(ir::CallStatic* node) override;
   void visit_CallVirtual(ir::CallVirtual* node) override;
   void visit_Typecheck(ir::Typecheck* node) override;
+  void visit_Lambda(ir::Lambda* node) override;
+  void visit_AssignmentLocal(ir::AssignmentLocal* node) override;
+  void visit_AssignmentGlobal(ir::AssignmentGlobal* node) override;
 
   void emit_range(const Source::Range& range);
 
  private:
   void emit_named_argument_reference(ir::Call* node, Symbol param_name);
+  void emit_assignment_target(ir::Assignment* node);
 
   ir::Node* target_;
   ir::Class* target_class_;
@@ -328,7 +351,7 @@ void FindReferencesHandler::call_static_named(ast::Node* name_node,
       // parameter.  Create a temporary Local that carries the correct
       // name and the call-site range so that emit_prepare_rename can
       // produce a valid response.
-      target_ = _new ir::Local(name, true, false, cursor_range);
+      target_ = zone_new<ir::Local>(name, true, false, cursor_range);
       cursor_range_ = cursor_range;
       return;
     }
@@ -605,15 +628,14 @@ void FindReferencesVisitor::emit_range(const Source::Range& range) {
   // if not filtered out.
   // The definition is explicitly emitted once (in find_and_emit_all_references),
   // so subsequent emissions with the same range are suppressed.
-  if (definition_emitted_ &&
-      definition_range_.is_valid() &&
-      range.from() == definition_range_.from() &&
-      range.to() == definition_range_.to()) {
-    return;
+  // For parameters, the definition is the name's range, but these references
+  // have the parameter's full range (including `--` or `[`).
+  bool is_definition = definition_range_.is_valid() && range == definition_range_;
+  if (!is_definition && target_ != null && target_->is_Parameter()) {
+    is_definition = range == target_->as_Parameter()->range();
   }
-  if (definition_range_.is_valid() &&
-      range.from() == definition_range_.from() &&
-      range.to() == definition_range_.to()) {
+  if (is_definition) {
+    if (definition_emitted_) return;
     definition_emitted_ = true;
   }
   auto from = source_manager_->compute_location(range.from());
@@ -632,8 +654,8 @@ void FindReferencesVisitor::emit_range(const Source::Range& range) {
   int end_col = utf16_offset_in_line(to);
 
   // The source range may include prefix syntax that is not part of the
-  // renamable identifier — e.g., "[" for block parameters, "--" for named
-  // parameters, "." for dot-access, or "constructor." for named constructors.
+  // renamable identifier -- e.g., "." for dot-access and `prefix.Class`
+  // references, or ".", "this." and "--." for field-storing parameters.
   // Adjust the start column so the emitted range covers exactly the name.
   if (target_name_len_ > 0 &&
       from.line_number == to.line_number &&
@@ -680,9 +702,7 @@ void FindReferencesVisitor::visit_Reference(ir::Reference* node) {
           if (candidate->is_Dot()) {
             auto* receiver = candidate->as_Dot()->receiver();
             if (receiver->is_Identifier() || receiver->is_Dot()) {
-              auto range = receiver->is_Identifier()
-                  ? receiver->selection_range()
-                  : receiver->as_Dot()->name()->selection_range();
+              auto range = name_range(receiver);
               if (range_matches_name(range, target_class_->name().c_str(), source_manager_)) {
                 emit_range(range);
                 return true;
@@ -715,6 +735,32 @@ void FindReferencesVisitor::visit_Reference(ir::Reference* node) {
   }
 }
 
+void FindReferencesVisitor::visit_Lambda(ir::Lambda* node) {
+  // The captured arguments are compiler-generated references that have the
+  // range of the whole lambda. Only the lambda's code has source references.
+  node->code()->accept(this);
+}
+
+void FindReferencesVisitor::emit_assignment_target(ir::Assignment* node) {
+  // The IR range is the operator ("=", "+=", ...), so use the left-hand side
+  // from the map. Only identifier assignments are in the map.
+  // For compound assignments the read of the old value is a reference with
+  // the same range, so the range is emitted twice. The LSP server
+  // deduplicates locations.
+  auto* ast_left = ir_to_ast_map_.lookup(node);
+  if (ast_left != null) emit_range(name_range(ast_left));
+}
+
+void FindReferencesVisitor::visit_AssignmentLocal(ir::AssignmentLocal* node) {
+  if (node->local() == target_) emit_assignment_target(node);
+  TraversingVisitor::visit_AssignmentLocal(node);
+}
+
+void FindReferencesVisitor::visit_AssignmentGlobal(ir::AssignmentGlobal* node) {
+  if (node->global() == target_) emit_assignment_target(node);
+  TraversingVisitor::visit_AssignmentGlobal(node);
+}
+
 void FindReferencesVisitor::visit_CallVirtual(ir::CallVirtual* node) {
   if (virtual_call_filter_.should_include(node)) {
     // For getter calls, CallVirtual::range() covers the selector name in
@@ -745,11 +791,21 @@ void FindReferencesVisitor::visit_CallStatic(ir::CallStatic* node) {
     }
     if (ast_target != null) {
       if (ast_target->is_Dot()) {
-        auto* receiver = ast_target->as_Dot()->receiver();
-        if (receiver->is_Identifier()) {
+        auto* dot = ast_target->as_Dot();
+        auto* receiver = dot->receiver();
+        if (is_unnamed_constructor_or_factory(method) &&
+            range_matches_name(dot->name()->selection_range(),
+                               target_class_->name().c_str(),
+                               source_manager_)) {
+          // `prefix.Class`: the class name is the dot's name.
+          emit_range(dot->name()->selection_range());
+          emitted = true;
+        } else if (receiver->is_Identifier()) {
+          // `Class.member`.
           emit_range(receiver->selection_range());
           emitted = true;
         } else if (receiver->is_Dot()) {
+          // `prefix.Class.member`.
           emit_range(receiver->as_Dot()->name()->selection_range());
           emitted = true;
         }
@@ -766,7 +822,11 @@ void FindReferencesVisitor::visit_CallStatic(ir::CallStatic* node) {
       // compiler for classes that extend another without an explicit
       // constructor) may have synthesized ranges that don't correspond to
       // the class name.
-      if (range_matches_name(node->range(), target_class_->name().c_str(), source_manager_)) {
+      // The no-argument `prefix.Class` form is a Dot expression, not a
+      // call, so it is not in the ir_to_ast map; its range ends with the
+      // class name.
+      if (range_matches_name(node->range(), target_class_->name().c_str(), source_manager_,
+                             /*allow_prefix=*/true)) {
         emit_range(node->range());
       }
     }
@@ -816,8 +876,8 @@ void FindReferencesVisitor::visit_Typecheck(ir::Typecheck* node) {
         node->kind() == ir::Typecheck::AS_CHECK ||
         node->kind() == ir::Typecheck::LOCAL_AS_CHECK) {
       auto* ast_type = ir_to_ast_map_.lookup(node);
-      if (ast_type != null) {
-        emit_range(ast_type->selection_range());
+      if (ast_type != null && ast_type->is_Expression()) {
+        emit_range(class_reference_range(ast_type->as_Expression()));
       }
     }
     // For PARAMETER_AS_CHECK, RETURN_AS_CHECK, and FIELD_* checks, the
@@ -1136,16 +1196,23 @@ void find_and_emit_all_references(
     virtual_call_filter.set_setter(field_setter);
   }
 
-  // For named constructors and factories, ir::Method::range() covers only the
-  // "constructor" keyword (set from ast::Method::selection_range() during
-  // resolution). The actual name (e.g., "my-named-ctor" in
-  // "constructor.my-named-ctor") lives in the ast::Dot node's name()
-  // Identifier. Use its range instead.
-  // TODO(floitsch): Investigate whether ir::Method should store a name range
-  // that covers the named constructor/factory name, so we don't need to go
-  // through the ir_to_ast map here.
   Source::Range definition_range = target_range(target);
-  if (target->is_Method()) {
+  if (target->is_Parameter()) {
+    // The parameter's range covers prefixes and brackets (`--name`, `[name]`);
+    // the AST has the exact range of the name.
+    auto* ast_node = ir_to_ast.lookup(target);
+    if (ast_node != null && ast_node->is_Parameter()) {
+      definition_range = ast_node->as_Parameter()->name()->selection_range();
+    }
+  } else if (target->is_Method()) {
+    // For named constructors and factories, ir::Method::range() covers only the
+    // "constructor" keyword (set from ast::Method::selection_range() during
+    // resolution). The actual name (e.g., "my-named-ctor" in
+    // "constructor.my-named-ctor") lives in the ast::Dot node's name()
+    // Identifier. Use its range instead.
+    // TODO(floitsch): Investigate whether ir::Method should store a name range
+    // that covers the named constructor/factory name, so we don't need to go
+    // through the ir_to_ast map here.
     auto* method = target->as_Method();
     if (is_unnamed_constructor_or_factory(method)) {
       definition_range = method->holder()->range();

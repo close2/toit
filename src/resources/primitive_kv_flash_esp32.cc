@@ -69,7 +69,11 @@ PRIMITIVE(init) {
   }
 
   PersistentResourceGroup* resource_group = _new PersistentResourceGroup(handle, process);
-  if (!resource_group) FAIL(MALLOC_FAILED);
+  if (!resource_group) {
+    // The resource group has not adopted the successfully opened handle.
+    nvs_close(handle);
+    FAIL(MALLOC_FAILED);
+  }
 
   proxy->set_external_address(resource_group);
   return proxy;
@@ -97,19 +101,24 @@ PRIMITIVE(read_bytes) {
     return Primitive::os_error(err, process);
   }
 
+  // The two NVS reads take separate locks. A concurrent writer can shrink the
+  // blob, yielding ESP_OK with fewer bytes than the allocated array. Do not
+  // return the unwritten tail; report the same error as a growing blob.
+  if (length != static_cast<size_t>(bytes.length())) {
+    return Primitive::os_error(ESP_ERR_NVS_INVALID_LENGTH, process);
+  }
+
   return array;
 }
 
 PRIMITIVE(write_bytes) {
-  ARGS(PersistentResourceGroup, resource_group, cstring, key, ByteArray, value);
+  ARGS(PersistentResourceGroup, resource_group, cstring, key, Blob, value);
   if (!is_valid_key(key, process)) FAIL(INVALID_ARGUMENT);
   // The NVS code does not check for malloc failure.  See
   // https://github.com/toitware/toit/issues/961
   AllowThrowingNew issue_961;
 
-  ByteArray::Bytes bytes(value);
-
-  esp_err_t err = nvs_set_blob(resource_group->handle(), key, bytes.address(), bytes.length());
+  esp_err_t err = nvs_set_blob(resource_group->handle(), key, value.address(), value.length());
   if (err != ESP_OK) return Primitive::os_error(err, process);
 
   err = nvs_commit(resource_group->handle());

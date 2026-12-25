@@ -31,9 +31,15 @@
 #ifdef TOIT_ESP32
 #include "spi_flash_mmap.h"
 #include "rtc_memory_esp32.h"
+#elif defined(TOIT_EC618)
+#include "rtc_memory_ec618.h"
+#include "embedded_data.h"
+extern "C" {
+  #include "mem_map.h"
+}
 #endif
 
-#ifndef RAW
+#if !defined(RAW) && !defined(TOIT_EMBEDDED)
 #include "compiler/compiler.h"
 #endif
 
@@ -126,7 +132,7 @@ static Object* write_on_std(const uint8* bytes, size_t length, bool is_stdout, b
   return process->null_object();
 }
 
-#elif (_POSIX_C_SOURCE >= 199309L || _BSD_SOURCE) && defined(_POSIX_THREAD_SAFE_FUNCTIONS)
+#elif (_POSIX_C_SOURCE >= 199309L || _BSD_SOURCE) && defined(_POSIX_THREAD_SAFE_FUNCTIONS) && !defined(TOIT_ZEPHYR)
 
 static Object* write_on_std(const uint8* bytes, size_t length, bool is_stdout, bool newline, Process* process) {
   FILE* stream = is_stdout ? stdout : stderr;
@@ -180,6 +186,14 @@ PRIMITIVE(main_arguments) {
     decoder.remove_disposing_finalizers();
     FAIL(ALLOCATION_FAILED);
   }
+  if (decoder.malformed_input()) {
+    // Not produced by the encoder. Drop the arguments and free all of them
+    // (see task_receive_message).
+    decoder.remove_disposing_finalizers();
+    process->clear_main_arguments();
+    MessageDecoder::deallocate(arguments);
+    FAIL(INVALID_ARGUMENT);
+  }
 
   process->clear_main_arguments();
   free(arguments);
@@ -196,6 +210,14 @@ PRIMITIVE(spawn_arguments) {
   if (decoder.allocation_failed()) {
     decoder.remove_disposing_finalizers();
     FAIL(ALLOCATION_FAILED);
+  }
+  if (decoder.malformed_input()) {
+    // Not produced by the encoder. Drop the arguments and free all of them
+    // (see task_receive_message).
+    decoder.remove_disposing_finalizers();
+    process->clear_spawn_arguments();
+    MessageDecoder::deallocate(arguments);
+    FAIL(INVALID_ARGUMENT);
   }
 
   process->clear_spawn_arguments();
@@ -224,7 +246,7 @@ PRIMITIVE(spawn) {
   InitialMemoryManager initial_memory_manager;
   if (!initial_memory_manager.allocate()) FAIL(ALLOCATION_FAILED);
 
-  unsigned size = 0;
+  word size = 0;
   { MessageEncoder size_encoder(process, null);
     if (!size_encoder.encode(arguments)) {
       return size_encoder.create_error_object(process);
@@ -278,6 +300,10 @@ PRIMITIVE(process_signal_kill) {
 
 PRIMITIVE(process_current_id) {
   return Smi::from(process->id());
+}
+
+PRIMITIVE(process_system_id) {
+  return Smi::from(VM::current()->scheduler()->boot_process_id());
 }
 
 PRIMITIVE(process_get_priority) {
@@ -375,14 +401,15 @@ PRIMITIVE(byte_array_convert_to_string) {
 PRIMITIVE(blob_index_of) {
   ARGS(Blob, bytes, int, byte, word, from, word, to);
   if (!(0 <= from && from <= to && to <= bytes.length())) FAIL(OUT_OF_BOUNDS);
-#if defined(__x86_64__) && !defined(__SANITIZE_THREAD__)
+#if defined(__x86_64__) && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__) && !defined(TOIT_ASAN)
   const uint8* address = bytes.address();
   // Algorithm from https://github.com/erikcorry/struhchuh.
   // Search for "*" using only aligned SSE2 128 bit loads. This may load data
   // either side of the string, but can never cause a fault because the loads are
   // in 128 bit sections also covered by the string and the fault hardware works
   // at a higher granularity.  Threadsanitizer doesn't understand this and reports
-  // use-after-frees.
+  // use-after-frees. AddressSanitizer also rejects loads outside the allocation;
+  // sanitizer builds use the bounded memchr path below.
   int last_bits = reinterpret_cast<uintptr_t>(address + from) & 15;
   // The movemask_epi8 instruction takes the top bit of each of the 16 bytes and
   // puts them in the low 16 bits of the register, so we use a 16 bit mask here.
@@ -463,7 +490,7 @@ PRIMITIVE(crc) {
       entry = int_table_entry;
     }
     if (big_endian) {
-      accumulator = (accumulator << 8) ^ entry;
+      accumulator = Utils::wrapping_shift_left(accumulator, 8) ^ entry;
     } else {
       accumulator = (static_cast<uint64>(accumulator) >> 8) ^ entry;
     }
@@ -517,8 +544,10 @@ PRIMITIVE(string_write_to_byte_array) {
   ARGS(Blob, source_bytes, MutableBlob, dest, word, from, word, to, word, dest_index);
   if (to == from) return _raw_dest;
   if (from < 0 || to > source_bytes.length() || from > to) FAIL(OUT_OF_BOUNDS);
-  if (dest_index + to - from > dest.length()) FAIL(OUT_OF_BOUNDS);
-  memcpy(&dest.address()[dest_index], &source_bytes.address()[from], to - from);
+  if (dest_index < 0 || to - from > dest.length() - dest_index) FAIL(OUT_OF_BOUNDS);
+  // The source and destination may be the same byte array (or overlapping
+  // slices of it), so we must use memmove.
+  memmove(&dest.address()[dest_index], &source_bytes.address()[from], to - from);
   return _raw_dest;
 }
 
@@ -531,7 +560,7 @@ PRIMITIVE(put_uint_big_endian) {
   // We don't need to check for <0 on unsigned values.  Can't have integer
   // overflow when they are both constrained in size (assuming the byte
   // array can't be close to 4Gbytes large).
-  if (unsigned_offset > length || unsigned_width > 9 || unsigned_offset + unsigned_width > length) {
+  if (unsigned_offset > length || unsigned_width > 8 || unsigned_offset + unsigned_width > length) {
     FAIL(OUT_OF_BOUNDS);
   }
   for (int i = width - 1; i >= 0; i--) {
@@ -544,15 +573,16 @@ PRIMITIVE(put_uint_big_endian) {
 PRIMITIVE(put_uint_little_endian) {
   ARGS(Object, unused, MutableBlob, dest, int, width, word, offset, int64, value);
   USE(unused);
-  unsigned width_minus_1 = width - 1;  // This means width 0 is rejected.
+  unsigned unsigned_width = width;
   uword unsigned_offset = offset;
   uword length = dest.length();
   // We don't need to check for <0 on unsigned values.  Can't have integer
   // overflow when they are both constrained in size (assuming the byte
   // array can't be close to 4Gbytes large).
-  if (unsigned_offset > length || width_minus_1 >= 8 || unsigned_offset + width_minus_1 >= length) {
+  if (unsigned_offset > length || unsigned_width == 0 || unsigned_width > 8 || unsigned_offset + unsigned_width > length) {
     FAIL(OUT_OF_BOUNDS);
   }
+  uword width_minus_1 = unsigned_width - 1;
   for (uword i = 0; i <= width_minus_1; i++) {
     dest.address()[offset + i] = value;
     value >>= 8;
@@ -568,7 +598,7 @@ PRIMITIVE(put_float_32_little_endian) {
   // We don't need to check for <0 on unsigned values.  Can't have integer
   // overflow when they are both constrained in size (assuming the byte
   // array can't be close to 4Gbytes large).
-  if (unsigned_offset > length || unsigned_offset + 4 >= length) {
+  if (unsigned_offset > length || unsigned_offset + 4 > length) {
     FAIL(OUT_OF_BOUNDS);
   }
   float raw = value;
@@ -584,7 +614,7 @@ PRIMITIVE(put_float_64_little_endian) {
   // We don't need to check for <0 on unsigned values.  Can't have integer
   // overflow when they are both constrained in size (assuming the byte
   // array can't be close to 4Gbytes large).
-  if (unsigned_offset > length || unsigned_offset + 8 >= length) {
+  if (unsigned_offset > length || unsigned_offset + 8 > length) {
     FAIL(OUT_OF_BOUNDS);
   }
   memcpy(dest.address() + offset, &value, sizeof value);
@@ -634,18 +664,19 @@ PRIMITIVE(read_uint_little_endian) {
 PRIMITIVE(read_int_big_endian) {
   ARGS(Object, unused, Blob, source, int, width, word, offset);
   USE(unused);
-  unsigned width_minus_1 = width - 1;  // This means size 0 is rejected.
+  unsigned unsigned_width = width;
   uword unsigned_offset = offset;
   uword length = source.length();
   // We don't need to check for <0 on unsigned values.  Can't have integer
   // overflow when they are both constrained in size (assuming the byte
   // array can't be close to 4Gbytes large).
-  if (unsigned_offset > length || width_minus_1 >= 8 || unsigned_offset + width_minus_1 >= length) {
+  if (unsigned_offset > length || unsigned_width == 0 || unsigned_width > 8 || unsigned_offset + unsigned_width > length) {
     FAIL(OUT_OF_BOUNDS);
   }
+  uword width_minus_1 = unsigned_width - 1;
   int64 value = static_cast<int8>(source.address()[offset]);  // Sign extend.
   for (uword i = 1; i <= width_minus_1; i++) {
-    value <<= 8;
+    value = Utils::wrapping_shift_left(value, 8);
     value |= source.address()[offset + i];
   }
   return Primitive::integer(value, process);
@@ -654,18 +685,19 @@ PRIMITIVE(read_int_big_endian) {
 PRIMITIVE(read_int_little_endian) {
   ARGS(Object, unused, Blob, source, int, width, word, offset);
   USE(unused);
-  unsigned width_minus_1 = width - 1;  // This means size 0 is rejected.
+  unsigned unsigned_width = width;
   uword unsigned_offset = offset;
   uword length = source.length();
   // We don't need to check for <0 on unsigned values.  Can't have integer
   // overflow when they are both constrained in size (assuming the byte
   // array can't be close to 4Gbytes large).
-  if (unsigned_offset > length || width_minus_1 >= 8 || unsigned_offset + width_minus_1 >= length) {
+  if (unsigned_offset > length || unsigned_width == 0 || unsigned_width > 8 || unsigned_offset + unsigned_width > length) {
     FAIL(OUT_OF_BOUNDS);
   }
+  uword width_minus_1 = unsigned_width - 1;
   int64 value = static_cast<int8>(source.address()[offset + width_minus_1]);  // Sign extend.
   for (uword i = width_minus_1; i != 0; i--) {
-    value <<= 8;
+    value = Utils::wrapping_shift_left(value, 8);
     value |= source.address()[offset + i - 1];
   }
   return Primitive::integer(value, process);
@@ -692,29 +724,28 @@ PRIMITIVE(smi_add) {
   if (!is_large_integer(arg)) FAIL(WRONG_OBJECT_TYPE);
   overflow:
   int64 other = is_smi(arg) ? (int64) Smi::value(arg) : LargeInteger::cast(arg)->value();
-  return Primitive::integer((int64) receiver + other, process);
+  return Primitive::integer(Utils::wrapping_add(receiver, other), process);
 }
 
 PRIMITIVE(smi_subtract) {
   ARGS(word, receiver, Object, arg);
   if (is_smi(arg)) {
-    word other = Smi::value(arg);
-    if ((receiver < 0) && (other > Smi::MAX_SMI_VALUE + receiver)) goto overflow;
-    if ((receiver > 0) && (other < Smi::MIN_SMI_VALUE + receiver)) goto overflow;
-    return Smi::from(receiver - other);
+    // Smis have fewer bits than words, so the difference fits a word.
+    return Primitive::integer(static_cast<int64>(receiver) - Smi::value(arg), process);
   }
   if (!is_large_integer(arg)) FAIL(WRONG_OBJECT_TYPE);
-  overflow:
-  int64 other = is_smi(arg) ? (int64) Smi::value(arg) : LargeInteger::cast(arg)->value();
-  return Primitive::integer((int64) receiver - other, process);
+  int64 other = LargeInteger::cast(arg)->value();
+  return Primitive::integer(Utils::wrapping_sub(receiver, other), process);
 }
 
 PRIMITIVE(smi_multiply) {
   ARGS(word, receiver, Object, arg);
   if (is_smi(arg)) {
-    word other = Smi::value(arg);
+    // The tagged smi is `other << 1`, so the product is the tagged result.
+    // Using it avoids shifting a negative value.
+    word tagged_other = reinterpret_cast<word>(arg);
     word result;
-    if (__builtin_mul_overflow(receiver, other << 1, &result)) goto overflow;
+    if (__builtin_mul_overflow(receiver, tagged_other, &result)) goto overflow;
     Smi* r = reinterpret_cast<Smi*>(result);
     ASSERT(r == Smi::from(result >> 1));
     return r;
@@ -722,7 +753,7 @@ PRIMITIVE(smi_multiply) {
   if (!is_large_integer(arg)) FAIL(WRONG_OBJECT_TYPE);
   overflow:
   int64 other = is_smi(arg) ? (int64) Smi::value(arg) : LargeInteger::cast(arg)->value();
-  return Primitive::integer((int64) receiver * other, process);
+  return Primitive::integer(Utils::wrapping_mul(receiver, other), process);
 }
 
 PRIMITIVE(smi_divide) {
@@ -730,7 +761,8 @@ PRIMITIVE(smi_divide) {
   if (is_smi(arg)) {
     word other = Smi::value(arg);
     if (other == 0) return Primitive::mark_as_error(process->program()->division_by_zero());
-    return Smi::from(receiver / other);
+    // MIN_SMI / -1 is not a smi; Primitive::integer promotes it.
+    return Primitive::integer((int64) receiver / other, process);
   }
   if (!is_large_integer(arg)) FAIL(WRONG_OBJECT_TYPE);
   int64 other = is_smi(arg) ? (int64) Smi::value(arg) : LargeInteger::cast(arg)->value();
@@ -751,9 +783,57 @@ PRIMITIVE(smi_mod) {
 }
 
 // Signed for base 10, unsigned for bases 2, 8 or 16.
+#ifdef TOIT_EC618
+// Newlib nano doesn't support 64-bit printf specifiers (PRId64 etc.).
+// Manual int64-to-string conversion.
+static void int64_to_string(char* buffer, size_t size, int64 value, int base) {
+  if (value == 0) { buffer[0] = '0'; buffer[1] = '\0'; return; }
+  char tmp[70];
+  int i = 0;
+  bool negative = false;
+  uint64 uval;
+  if (base == 10 && value < 0) {
+    negative = true;
+    uval = uint64(0) - static_cast<uint64>(value);
+  } else {
+    uval = static_cast<uint64>(value);
+  }
+  while (uval > 0 && i < 68) {
+    int digit = uval % base;
+    tmp[i++] = digit < 10 ? '0' + digit : 'a' + digit - 10;
+    uval /= base;
+  }
+  char* p = buffer;
+  if (negative) *p++ = '-';
+  for (int j = i - 1; j >= 0; j--) *p++ = tmp[j];
+  *p = '\0';
+}
+#endif
+
 static Object* printf_style_integer_to_string(Process* process, int64 value, int base) {
   ASSERT(base == 2 || base == 8 || base == 10 || base == 16);
   char buffer[70];
+#ifdef TOIT_EC618
+  // Newlib nano doesn't support 64-bit format specifiers.
+  // Hexadecimal and octal formatting preserve all 64 bits of negative values.
+  if (base == 2) {
+    char* p = buffer;
+    int first_bit = value == 0 ? 0 : 63 - Utils::clz(value);
+    for (int i = first_bit; i >= 0; i--) {
+      *p++ = '0' + ((value >> i) & 1);
+    }
+    *p++ = '\0';
+  } else if (value >= INT_MIN && value <= INT_MAX && (base == 10 || value >= 0)) {
+    int v = static_cast<int>(value);
+    switch (base) {
+      case 8:  snprintf(buffer, sizeof(buffer), "%o", static_cast<unsigned>(v)); break;
+      case 10: snprintf(buffer, sizeof(buffer), "%d", v); break;
+      case 16: snprintf(buffer, sizeof(buffer), "%x", static_cast<unsigned>(v)); break;
+    }
+  } else {
+    int64_to_string(buffer, sizeof(buffer), value, base);
+  }
+#else
   switch (base) {
     case 2: {
       char* p = buffer;
@@ -776,6 +856,7 @@ static Object* printf_style_integer_to_string(Process* process, int64 value, int
     default:
       buffer[0] = '\0';
   }
+#endif
   return process->allocate_string_or_error(buffer);
 }
 
@@ -795,9 +876,9 @@ PRIMITIVE(int64_to_string) {
     char sign = '+';
     if (value < 0) {
       sign = '-';
-      // This also works fine for min-int.  The negation has no effect, but the
-      // correct value ends up in the unsigned variable.
-      unsigned_value = -value;
+      // Negate in unsigned arithmetic, so that min-int does not overflow. Its
+      // magnitude is representable as uint64.
+      unsigned_value = 0 - static_cast<uint64>(value);
     } else {
       unsigned_value = value;
     }
@@ -822,15 +903,27 @@ PRIMITIVE(int64_to_string) {
 PRIMITIVE(uint64_to_string) {
   ARGS(int64, value);
   char buffer[70];
+#ifdef TOIT_EC618
+  // Newlib nano does not implement the unsigned 64-bit format specifier.
+  uint64 remaining = static_cast<uint64>(value);
+  char* start = buffer + sizeof(buffer);
+  *--start = '\0';
+  do {
+    *--start = '0' + remaining % 10;
+    remaining /= 10;
+  } while (remaining != 0);
+  return process->allocate_string_or_error(start);
+#else
   snprintf(buffer, sizeof(buffer), "%" PRIu64, static_cast<uint64>(value));
   return process->allocate_string_or_error(buffer);
+#endif
 }
 
 PRIMITIVE(large_integer_add) {
   ARGS(LargeInteger, receiver, Object, arg);
   int64 result = receiver->value();
-  if (is_smi(arg)) result += Smi::value(arg);
-  else if (is_large_integer(arg)) result += LargeInteger::cast(arg)->value();
+  if (is_smi(arg)) result = Utils::wrapping_add(result, Smi::value(arg));
+  else if (is_large_integer(arg)) result = Utils::wrapping_add(result, LargeInteger::cast(arg)->value());
   else FAIL(WRONG_OBJECT_TYPE);
   return Primitive::integer(result, process);
 }
@@ -838,8 +931,8 @@ PRIMITIVE(large_integer_add) {
 PRIMITIVE(large_integer_subtract) {
   ARGS(LargeInteger, receiver, Object, arg);
   int64 result = receiver->value();
-  if (is_smi(arg)) result -= Smi::value(arg);
-  else if (is_large_integer(arg)) result -= LargeInteger::cast(arg)->value();
+  if (is_smi(arg)) result = Utils::wrapping_sub(result, Smi::value(arg));
+  else if (is_large_integer(arg)) result = Utils::wrapping_sub(result, LargeInteger::cast(arg)->value());
   else FAIL(WRONG_OBJECT_TYPE);
   return Primitive::integer(result, process);
 }
@@ -847,41 +940,49 @@ PRIMITIVE(large_integer_subtract) {
 PRIMITIVE(large_integer_multiply) {
   ARGS(LargeInteger, receiver, Object, arg);
   int64 result = receiver->value();
-  if (is_smi(arg)) result *= Smi::value(arg);
-  else if (is_large_integer(arg)) result *= LargeInteger::cast(arg)->value();
+  if (is_smi(arg)) result = Utils::wrapping_mul(result, Smi::value(arg));
+  else if (is_large_integer(arg)) result = Utils::wrapping_mul(result, LargeInteger::cast(arg)->value());
   else FAIL(WRONG_OBJECT_TYPE);
   return Primitive::integer(result, process);
+}
+
+// Ints wrap around. Dividing int.MIN by -1 traps on x86 (SIGFPE, taking
+// down the whole VM), so division by -1 is handled separately.
+static int64 wrapping_negate(int64 value) {
+  return static_cast<int64>(0 - static_cast<uint64>(value));
 }
 
 PRIMITIVE(large_integer_divide) {
   ARGS(LargeInteger, receiver, Object, arg);
   int64 result = receiver->value();
+  int64 divisor;
   if (is_smi(arg)) {
-    if (Smi::value(arg) == 0) return Primitive::mark_as_error(process->program()->division_by_zero());
-    result /= Smi::value(arg);
+    divisor = Smi::value(arg);
   } else if (is_large_integer(arg)) {
-    ASSERT(LargeInteger::cast(arg)->value() != 0LL);
-    result /= LargeInteger::cast(arg)->value();
+    divisor = LargeInteger::cast(arg)->value();
   } else FAIL(WRONG_OBJECT_TYPE);
+  if (divisor == 0) return Primitive::mark_as_error(process->program()->division_by_zero());
+  result = (divisor == -1) ? wrapping_negate(result) : result / divisor;
   return Primitive::integer(result, process);
 }
 
 PRIMITIVE(large_integer_mod) {
   ARGS(LargeInteger, receiver, Object, arg);
   int64 result = receiver->value();
+  int64 divisor;
   if (is_smi(arg)) {
-    if (Smi::value(arg) == 0) return Primitive::mark_as_error(process->program()->division_by_zero());
-    result %= Smi::value(arg);
+    divisor = Smi::value(arg);
   } else if (is_large_integer(arg)) {
-    ASSERT(LargeInteger::cast(arg)->value() != 0LL);
-    result %= LargeInteger::cast(arg)->value();
+    divisor = LargeInteger::cast(arg)->value();
   } else FAIL(WRONG_OBJECT_TYPE);
+  if (divisor == 0) return Primitive::mark_as_error(process->program()->division_by_zero());
+  result = (divisor == -1) ? 0 : result % divisor;
   return Primitive::integer(result, process);
 }
 
 PRIMITIVE(large_integer_unary_minus) {
   ARGS(LargeInteger, receiver);
-  return Primitive::integer(-receiver->value(), process);
+  return Primitive::integer(Utils::wrapping_negate(receiver->value()), process);
 }
 
 PRIMITIVE(large_integer_not) {
@@ -942,7 +1043,7 @@ PRIMITIVE(large_integer_shift_left) {
   ARGS(LargeInteger, receiver, int64, number_of_bits);
   if (number_of_bits < 0) FAIL(NEGATIVE_ARGUMENT);
   if (number_of_bits >= LARGE_INT_BIT_SIZE) return Primitive::integer(0, process);
-  return Primitive::integer(receiver->value() << number_of_bits, process);
+  return Primitive::integer(Utils::wrapping_shift_left(receiver->value(), number_of_bits), process);
 }
 
 PRIMITIVE(float_unary_minus) {
@@ -1076,37 +1177,219 @@ PRIMITIVE(time) {
   return Primitive::integer(timestamp, process);
 }
 
+struct TimeFields {
+  int64 year;
+  int month;    // 0-11, like tm_mon.
+  int day;      // 1-31.
+  int hour;
+  int minute;
+  int second;   // Normally 0-59, but the C library may report a leap second.
+  int weekday;  // 0-6, Sunday is 0.
+  int yearday;  // 0-365.
+  bool is_dst;
+};
+
 #ifdef TOIT_WINDOWS
-static struct tm* gmtime_r(const time_t* t, struct tm* timeinfo) {
-  return gmtime_s(timeinfo, t) ? NULL : timeinfo;
+// Calendar computations for time_info. Dates are in the proleptic Gregorian
+// calendar and, like POSIX time_t, timestamps ignore leap seconds.
+
+static const int64 SECONDS_PER_DAY = 24 * 60 * 60;
+
+static int64 floor_div(int64 a, int64 b) {
+  ASSERT(b > 0);
+  int64 q = a / b;
+  return (a % b < 0) ? q - 1 : q;
 }
 
-static struct tm* localtime_r(const time_t* t, struct tm* timeinfo) {
-  return localtime_s(timeinfo, t) ? NULL : timeinfo;
+static bool is_leap_year(int64 year) {
+  return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
 }
-#endif
+
+// The number of days from 1970-01-01 to the given date (month in 1-12).
+// This is 'days_from_civil' of Howard Hinnant's "chrono-Compatible Low-Level
+// Date Algorithms" (public domain).
+// The computation uses years that start on March 1st, so that the leap day is
+// the last day of the year, and 400-year eras of 146097 days.
+static int64 days_from_civil(int64 year, int month, int day) {
+  year -= month <= 2;
+  int64 era = floor_div(year, 400);
+  // In [0, 399].
+  int64 year_of_era = year - era * 400;
+  // In [0, 365], counted from March 1st.
+  int64 day_of_year = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+  // In [0, 146096].
+  int64 day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+  // 719468 is the number of days from 0000-03-01 to 1970-01-01.
+  return era * 146097 + day_of_era - 719468;
+}
+
+// 0 is Sunday, like tm_wday. 1970-01-01 was a Thursday.
+static int weekday_from_days(int64 days) {
+  return static_cast<int>(days - floor_div(days + 4, 7) * 7 + 4);
+}
+
+// Computes the UTC fields of the given timestamp without calling the C
+// library. This is exact for every int64, unlike gmtime_s on Windows which
+// rejects all times before 1970.
+// This is 'civil_from_days' of Howard Hinnant's algorithms.
+static void utc_fields(int64 timestamp, TimeFields* fields) {
+  int64 days = floor_div(timestamp, SECONDS_PER_DAY);
+  // The rounded-down day can start below INT64_MIN. Use the remainder
+  // instead of multiplying it back into seconds.
+  int seconds_of_day = static_cast<int>(timestamp % SECONDS_PER_DAY);
+  if (seconds_of_day < 0) seconds_of_day += SECONDS_PER_DAY;
+  // Days since 0000-03-01.
+  int64 z = days + 719468;
+  int64 era = floor_div(z, 146097);
+  // In [0, 146096].
+  int64 day_of_era = z - era * 146097;
+  // In [0, 399].
+  int64 year_of_era =
+      (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+  // In [0, 365], counted from March 1st.
+  int64 day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+  // In [0, 11], 0 is March.
+  int64 shifted_month = (5 * day_of_year + 2) / 153;
+  // In [0, 11], 0 is January.
+  int month = static_cast<int>(shifted_month < 10 ? shifted_month + 2 : shifted_month - 10);
+  int64 year = year_of_era + era * 400 + (month <= 1);
+  fields->year = year;
+  fields->month = month;
+  fields->day = static_cast<int>(day_of_year - (153 * shifted_month + 2) / 5 + 1);
+  fields->hour = seconds_of_day / 3600;
+  fields->minute = (seconds_of_day / 60) % 60;
+  fields->second = seconds_of_day % 60;
+  fields->weekday = weekday_from_days(days);
+  fields->yearday = static_cast<int>(days - days_from_civil(year, 1, 1));
+  fields->is_dst = false;
+}
+
+// Converts with the C library's localtime. Returns false if the C library
+// can't convert the timestamp.
+static bool os_localtime(int64 timestamp, struct tm* result) {
+  memset(result, 0, sizeof(*result));
+  time_t t = static_cast<time_t>(timestamp);
+  if (static_cast<int64>(t) != timestamp) return false;
+  // The CRT's localtime_s fails with EINVAL for times before 1970 and after
+  // 3000-12-31T23:59:59Z (_MAX__TIME64_T). Don't hand them to it.
+  const int64 MAX_WINDOWS_TIME = 32535215999LL;
+  if (timestamp < 0 || timestamp > MAX_WINDOWS_TIME) return false;
+  return localtime_s(result, &t) == 0;
+}
+
+// Returns the year in [first, first + 27] that has the same calendar as the
+// given year: it is a leap year if the given year is, and it starts on the
+// same weekday. The range must not contain a year divisible by 100, so that
+// it repeats every 28 years and contains all 14 calendars.
+static int equivalent_year(int64 year, int first) {
+  bool is_leap = is_leap_year(year);
+  int weekday = weekday_from_days(days_from_civil(year, 1, 1));
+  for (int candidate = first; candidate < first + 28; candidate++) {
+    if (is_leap_year(candidate) == is_leap &&
+        weekday_from_days(days_from_civil(candidate, 1, 1)) == weekday) {
+      return candidate;
+    }
+  }
+  UNREACHABLE();
+}
+
+// Computes the local fields of the given timestamp.
+// The C library does this whenever it can. Otherwise (on Windows for times
+// before 1970 or after the year 3000) the timestamp
+// is moved by whole days into an equivalent year (same leap-year status and
+// weekdays) that the C library handles: 1971-1998 for earlier times,
+// 2010-2037 for later ones. The UTC offset and daylight-saving status that the
+// C library reports for the moved time are then applied to the original
+// timestamp.
+// The Windows C library has no historical zone data: it applies the rules of
+// the zone (from the TZ variable or the system settings) to every year, so
+// the result is what it would compute if it accepted the timestamp.
+// The equivalent years are the closest to the range of the C library, which
+// keeps the results continuous at its limits.
+// Returns false if the timestamp is out of range.
+static bool local_fields(int64 timestamp, TimeFields* fields) {
+  struct tm tm;
+  if (os_localtime(timestamp, &tm)) {
+    fields->year = static_cast<int64>(tm.tm_year) + 1900;
+    fields->month = tm.tm_mon;
+    fields->day = tm.tm_mday;
+    fields->hour = tm.tm_hour;
+    fields->minute = tm.tm_min;
+    fields->second = tm.tm_sec;
+    fields->weekday = tm.tm_wday;
+    fields->yearday = tm.tm_yday;
+    // When the information isn't available we just say false for daylight saving.
+    fields->is_dst = tm.tm_isdst > 0;
+    return true;
+  }
+  TimeFields utc;
+  utc_fields(timestamp, &utc);
+  // Avoid overflows in the shift below. The caller rejects these years anyway.
+  if (!Smi::is_valid32(utc.year)) return false;
+  int equivalent = equivalent_year(utc.year, utc.year < 2000 ? 1971 : 2010);
+  int64 shift_days = days_from_civil(equivalent, 1, 1) - days_from_civil(utc.year, 1, 1);
+  int64 moved = timestamp + shift_days * SECONDS_PER_DAY;
+  if (!os_localtime(moved, &tm)) return false;
+  int64 local_moved_days = days_from_civil(static_cast<int64>(tm.tm_year) + 1900, tm.tm_mon + 1, tm.tm_mday);
+  int64 local_moved =
+      local_moved_days * SECONDS_PER_DAY + tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec;
+  int64 offset = local_moved - moved;
+  utc_fields(timestamp + offset, fields);
+  fields->is_dst = tm.tm_isdst > 0;
+  return true;
+}
+
+#else
+
+// Use the C library on non-Windows targets, including embedded devices, so
+// the calendar fallback doesn't add to their firmware. A failed conversion
+// must not expose the uninitialized fields of a struct tm.
+static bool posix_fields(int64 timestamp, bool is_utc, TimeFields* fields) {
+  time_t t = static_cast<time_t>(timestamp);
+  if (static_cast<int64>(t) != timestamp) return false;
+  struct tm tm;
+  memset(&tm, 0, sizeof(tm));
+  struct tm* converted = is_utc ? gmtime_r(&t, &tm) : localtime_r(&t, &tm);
+  if (converted == null) return false;
+  fields->year = static_cast<int64>(tm.tm_year) + 1900;
+  fields->month = tm.tm_mon;
+  fields->day = tm.tm_mday;
+  fields->hour = tm.tm_hour;
+  fields->minute = tm.tm_min;
+  fields->second = tm.tm_sec;
+  fields->weekday = tm.tm_wday;
+  fields->yearday = tm.tm_yday;
+  fields->is_dst = tm.tm_isdst > 0;
+  return true;
+}
+
+#endif  // TOIT_WINDOWS
 
 PRIMITIVE(time_info) {
   ARGS(int64, timestamp, bool, is_utc)
-  time_t t = timestamp;
+  TimeFields fields;
+#ifdef TOIT_WINDOWS
+  if (is_utc) {
+    utc_fields(timestamp, &fields);
+  } else if (!local_fields(timestamp, &fields)) {
+    FAIL(OUT_OF_RANGE);
+  }
+#else
+  if (!posix_fields(timestamp, is_utc, &fields)) FAIL(OUT_OF_RANGE);
+#endif
+  // Keep the year a small integer on all platforms.
+  if (!Smi::is_valid32(fields.year)) FAIL(OUT_OF_RANGE);
   Array* result = process->object_heap()->allocate_array(9, Smi::zero());
   if (result == null) FAIL(ALLOCATION_FAILED);
-  struct tm timeinfo;
-  if (is_utc) {
-    gmtime_r(&t, &timeinfo);
-  } else {
-    localtime_r(&t, &timeinfo);
-  }
-  result->at_put(0, Smi::from(timeinfo.tm_sec));
-  result->at_put(1, Smi::from(timeinfo.tm_min));
-  result->at_put(2, Smi::from(timeinfo.tm_hour));
-  result->at_put(3, Smi::from(timeinfo.tm_mday));
-  result->at_put(4, Smi::from(timeinfo.tm_mon));
-  result->at_put(5, Smi::from(timeinfo.tm_year + 1900));
-  result->at_put(6, Smi::from(timeinfo.tm_wday));
-  result->at_put(7, Smi::from(timeinfo.tm_yday));
-  // When the information isn't available we just say false for daylight saving.
-  result->at_put(8, BOOL(timeinfo.tm_isdst == 1));
+  result->at_put(0, Smi::from(fields.second));
+  result->at_put(1, Smi::from(fields.minute));
+  result->at_put(2, Smi::from(fields.hour));
+  result->at_put(3, Smi::from(fields.day));
+  result->at_put(4, Smi::from(fields.month));
+  result->at_put(5, Smi::from(static_cast<word>(fields.year)));
+  result->at_put(6, Smi::from(fields.weekday));
+  result->at_put(7, Smi::from(fields.yearday));
+  result->at_put(8, BOOL(fields.is_dst));
   return result;
 }
 
@@ -1114,7 +1397,9 @@ PRIMITIVE(seconds_since_epoch_local) {
   ARGS(int32, year, int32, month, int32, day, int32, hour, int32, min, int32, sec, Object, daylight_saving_is_active)
   struct tm decomposed;
   memset(&decomposed, 0, sizeof(decomposed));
-  decomposed.tm_year = year - 1900;
+  // Subtract unsigned, so that years close to the minimal int32 wrap around
+  // instead of overflowing.
+  decomposed.tm_year = static_cast<int32>(static_cast<uint32>(year) - 1900u);
   decomposed.tm_mon = month;
   decomposed.tm_mday = day;
   decomposed.tm_hour = hour;
@@ -1129,9 +1414,14 @@ PRIMITIVE(seconds_since_epoch_local) {
   } else {
     FAIL(WRONG_OBJECT_TYPE);
   }
+  // Some C libraries (ESP-IDF's newlib, macOS) fail for out-of-range years
+  // without setting errno. They set the weekday only on success, also when
+  // the timestamp itself is -1 (1969-12-31T23:59:59 UTC).
+  decomposed.tm_wday = -1;
   errno = 0;
   int64 result = mktime(&decomposed);
-  if (result == -1 && errno != 0) {
+  bool failed = result == -1 && (decomposed.tm_wday == -1 || errno != 0);
+  if (failed) {
     return process->null_object();
   }
   return Primitive::integer(result, process);
@@ -1389,6 +1679,16 @@ PRIMITIVE(string_rune_count) {
   const uword WORD_MASK = WORD_SIZE - 1;
   const uint8* address = bytes.address();
   word len = bytes.length();
+#if defined(TOIT_ASAN) || defined(__SANITIZE_ADDRESS__)
+  // The word-sized loads below read the bytes before and after the blob in
+  // the same aligned word. They can't fault, but AddressSanitizer rejects
+  // them (an external byte array is a malloced block of any size), so
+  // sanitizer builds count byte by byte.
+  for (word i = 0; i < len; i++) {
+    if ((address[i] & 0xc0) != 0x80) count++;
+  }
+  return Smi::from(count);
+#endif
   // This algorithm counts the runes in word-sized chunks of UTF-8.
   // We have to ensure that the memory reads are word aligned to avoid memory
   // faults.
@@ -1456,7 +1756,12 @@ PRIMITIVE(string_rune_count) {
 PRIMITIVE(smi_to_string_base_10) {
   ARGS(word, receiver);
   char buffer[32];
+#ifdef TOIT_EC618
+  // Newlib nano's %zd outputs "zd" literally.
+  snprintf(buffer, sizeof(buffer), "%d", static_cast<int>(receiver));
+#else
   snprintf(buffer, sizeof(buffer), "%zd", receiver);
+#endif
   return process->allocate_string_or_error(buffer);
 }
 
@@ -1722,15 +2027,20 @@ PRIMITIVE(string_at) {
   // Invalid index.  Return null.  This means you can still scan for ASCII characters very simply.
   if (!Utils::is_utf_8_prefix(c)) return process->null_object();
   int n_byte_sequence = Utils::bytes_in_utf_8_sequence(c);
-  // String contain only verified UTF-8 so there are some things we can guarantee.
-  ASSERT(n_byte_sequence <= 4);
-  ASSERT(index + n_byte_sequence <= receiver.length());
+  // The string library only builds valid UTF-8, but the string literals of a
+  // snapshot aren't validated, and native code can make strings. Don't read
+  // past the end of the string: a sequence that is cut off, or a lead byte
+  // of 0xf8 or above, isn't a character.
+  if (n_byte_sequence > 4 || n_byte_sequence > receiver.length() - index) {
+    return process->null_object();
+  }
   c = Utils::payload_from_prefix(c);
   for (int j = 1; j < n_byte_sequence; j++) {
     c <<= Utils::UTF_8_BITS_PER_BYTE;
     c |= receiver.address()[index + j] & Utils::UTF_8_MASK;
   }
-  ASSERT(c > Utils::MAX_ASCII);  // Verifier has prevented overlong sequences.
+  // An overlong sequence (in a string that isn't valid UTF-8) can decode to
+  // an ASCII value.
   return Smi::from(c);
 }
 
@@ -1858,11 +2168,14 @@ PRIMITIVE(list_add) {
       if (is_array(array_object = list->at(0))) {
         // Small array backing case.
         Array* array = Array::cast(array_object);
-        word size = Smi::value(list->at(1));
-        if (size < array->length()) {
-          list->at_put(1, Smi::from(size + 1));
-          array->at_put(size, value);
-          return process->null_object();
+        Object* size_object = list->at(1);
+        if (is_smi(size_object)) {
+          word size = Smi::value(size_object);
+          if (0 <= size && size < array->length()) {
+            list->at_put(1, Smi::from(size + 1));
+            array->at_put(size, value);
+            return process->null_object();
+          }
         }
       } else {
         // Large array backing case.
@@ -2008,7 +2321,7 @@ PRIMITIVE(smi_shift_left) {
   if (number_of_bits < 0) FAIL(NEGATIVE_ARGUMENT);
   if (number_of_bits >= 64) return Smi::zero();
   int64 value = Smi::value(receiver);
-  return Primitive::integer(value << number_of_bits, process);
+  return Primitive::integer(Utils::wrapping_shift_left(value, number_of_bits), process);
 }
 
 PRIMITIVE(task_new) {
@@ -2052,7 +2365,7 @@ PRIMITIVE(task_transfer) {
 PRIMITIVE(process_send) {
   ARGS(int, process_id, int, type, Object, array);
 
-  unsigned size = 0;
+  word size = 0;
   { MessageEncoder size_encoder(process, null);
     if (!size_encoder.encode(array)) {
       return size_encoder.create_error_object(process);
@@ -2067,6 +2380,14 @@ PRIMITIVE(process_send) {
   MessageEncoder encoder(process, buffer);  // Takes over buffer.
   if (!encoder.encode(array)) {
     return encoder.create_error_object(process);
+  }
+
+  // The life-cycle notices are created by the scheduler only. The system
+  // process trusts them, and without a boot process the payload of a
+  // TERMINATED notice becomes the exit state of the VM. The encoder frees
+  // the buffer.
+  if (type == SystemMessage::TERMINATED || type == SystemMessage::SPAWNED) {
+    FAIL(PERMISSION_DENIED);
   }
 
   // Takes over the buffer and neutralizes the MessageEncoder.
@@ -2089,6 +2410,8 @@ Object* MessageEncoder::create_error_object(Process* process) {
   Object* result = null;
   if (malloc_failed_) {
     FAIL(MALLOC_FAILED);
+  } else if (too_large_) {
+    FAIL(OUT_OF_RANGE);
   } else if (nesting_too_deep_) {
     result = process->allocate_string_or_error("NESTING_TOO_DEEP");
   } else if (problematic_class_id_ >= 0) {
@@ -2124,6 +2447,9 @@ PRIMITIVE(task_receive_message) {
   }
 
   Message* message = process->peek_message();
+  // The library only calls this when there is a message, but a program can
+  // call it at any time.
+  if (message == null) return process->null_object();
   MessageType message_type = message->message_type();
   Object* result = process->null_object();
 
@@ -2141,6 +2467,14 @@ PRIMITIVE(task_receive_message) {
     if (decoder.allocation_failed()) {
       decoder.remove_disposing_finalizers();
       FAIL(ALLOCATION_FAILED);
+    }
+    if (decoder.malformed_input()) {
+      // Not produced by the encoder. Drop the message like a canceled one.
+      // The objects decoded so far give their out-of-line data back to the
+      // message, and deleting the message frees all of it.
+      decoder.remove_disposing_finalizers();
+      process->remove_first_message();
+      return process->null_object();
     }
     decoder.register_external_allocations();
     system_message->free_data_but_keep_externals();
@@ -2179,10 +2513,15 @@ PRIMITIVE(add_finalizer) {
 
 PRIMITIVE(remove_finalizer) {
   ARGS(HeapObject, object)
+  // Objects on the program heap never get a finalizer (see add_finalizer),
+  // and they must not be modified.
+  if (object->on_program_heap(process)) return BOOL(false);
+  // Only instances get Toit finalizers (see add_finalizer). The same header
+  // bit marks the VM finalizer of an external byte array or string, which
+  // frees its memory: clearing it would leak the memory.
+  if (!is_instance(object)) return BOOL(false);
   bool result = object->has_active_finalizer();
-  // We don't remove it from the finalizer list, so that must happen at the
-  // next GC.
-  object->clear_has_active_finalizer();
+  if (result) process->object_heap()->remove_callable_finalizer(Instance::cast(object));
   return BOOL(result);
 }
 
@@ -2198,7 +2537,9 @@ PRIMITIVE(create_off_heap_byte_array) {
   uint8* buffer = allocation.alloc(length);
   if (buffer == null) FAIL(ALLOCATION_FAILED);
 
-  ByteArray* result = process->object_heap()->allocate_proxy(length, buffer, true);
+  // The memory comes from malloc. Clear it, so the program doesn't see what
+  // the VM or other processes freed.
+  ByteArray* result = process->object_heap()->allocate_external_byte_array(length, buffer, true, true);
   if (result == null) FAIL(ALLOCATION_FAILED);
   allocation.keep_result();
   return result;
@@ -2237,7 +2578,7 @@ PRIMITIVE(encode_object) {
   return result;
 }
 
-#ifdef TOIT_FREERTOS
+#ifdef TOIT_EMBEDDED
 #define STACK_ENCODING_BUFFER_SIZE (2*1024)
 #else
 #define STACK_ENCODING_BUFFER_SIZE (16*1024)
@@ -2266,7 +2607,11 @@ PRIMITIVE(rebuild_hash_index) {
   if (!is_array(o) || !is_array(n)) FAIL(OUT_OF_RANGE);
   Array* old_array = Array::cast(o);
   Array* new_array = Array::cast(n);
-  word index_mask = new_array->length() - 1;
+  word new_length = new_array->length();
+  // The probing below only stays in bounds and terminates for a non-empty
+  // power-of-two index array.
+  if (new_length == 0 || !Utils::is_power_of_two(new_length)) FAIL(INVALID_ARGUMENT);
+  word index_mask = new_length - 1;
   word length = old_array->length();
   for (word i = 0; i < length; i++) {
     Object* o = old_array->at(i);
@@ -2280,7 +2625,11 @@ PRIMITIVE(rebuild_hash_index) {
     }
     word slot = hash_and_position & index_mask;
     word step = 1;
+    // Triangular probing visits every slot of a power-of-two array within
+    // new_length steps. If there is no free slot, fail instead of looping
+    // forever.
     while (new_array->at(slot) != 0) {
+      if (step > new_length) FAIL(INVALID_ARGUMENT);
       slot = (slot + step) & index_mask;
       step++;
     }
@@ -2357,19 +2706,19 @@ PRIMITIVE(get_real_time_clock) {
   Object* tv_sec = Primitive::integer(time.tv_sec, process);
   if (Primitive::is_error(tv_sec)) return tv_sec;
   Object* tv_nsec = Primitive::integer(time.tv_nsec, process);
-  if (Primitive::is_error(tv_sec)) return tv_nsec;
+  if (Primitive::is_error(tv_nsec)) return tv_nsec;
   result->at_put(0, tv_sec);
   result->at_put(1, tv_nsec);
   return result;
 }
 
 PRIMITIVE(set_real_time_clock) {
-#ifdef TOIT_FREERTOS
+#ifdef TOIT_EMBEDDED
   ARGS(int64, tv_sec, int64, tv_nsec);
   if (sizeof(timespec::tv_sec) == sizeof(long) && (tv_sec < LONG_MIN || tv_sec > LONG_MAX)) FAIL(INVALID_ARGUMENT);
   if (tv_nsec < LONG_MIN || tv_nsec > LONG_MAX) FAIL(INVALID_ARGUMENT);
   struct timespec time = {
-    .tv_sec = static_cast<long>(tv_sec),
+    .tv_sec = static_cast<time_t>(tv_sec),
     .tv_nsec = static_cast<long>(tv_nsec),
   };
   static_assert(sizeof(time.tv_nsec) == sizeof(long), "Unexpected size of timespec field");
@@ -2516,7 +2865,7 @@ PRIMITIVE(serial_print_heap_report) {
 }
 
 PRIMITIVE(get_env) {
-#ifdef TOIT_FREERTOS
+#ifdef TOIT_EMBEDDED
   // FreeRTOS supports environment variables, but we prefer not to expose them.
   FAIL(UNIMPLEMENTED);
 #else
@@ -2530,7 +2879,7 @@ PRIMITIVE(get_env) {
 }
 
 PRIMITIVE(set_env) {
-#ifdef TOIT_FREERTOS
+#ifdef TOIT_EMBEDDED
   // FreeRTOS supports environment variables, but we prefer not to expose them.
   FAIL(UNIMPLEMENTED);
 #else
@@ -2564,14 +2913,20 @@ static spi_flash_mmap_handle_t firmware_mmap_handle;
 static bool firmware_is_mapped = false;
 #endif
 
+#ifdef TOIT_EC618
+// Canonical active-slot firmware view, implemented in primitive_ec618.cc. The
+// dual-slot relocation is hidden here: firmware.map reads the running slot as
+// its un-relocated, table-first canonical image so the SHA and delta-OTA are
+// slot-independent.
+uint32_t ec618_active_firmware_open(uint8** base_out);
+uint8 ec618_active_firmware_at(uint32 index);
+bool ec618_active_firmware_copy(uint32 from, uint32 to, uint8* dest);
+#endif
+
 PRIMITIVE(firmware_map) {
   ARGS(Object, bytes);
-#ifndef TOIT_ESP32
-  return bytes;
-#else
+#if defined(TOIT_ESP32)
   if (bytes != process->null_object()) {
-    // If we're passed non-null bytes, we use that as the
-    // firmware bits.
     return bytes;
   }
 
@@ -2579,18 +2934,14 @@ PRIMITIVE(firmware_map) {
   if (proxy == null) FAIL(ALLOCATION_FAILED);
 
   if (firmware_is_mapped) {
-    // We unmap to allow the next attempt to get the current
-    // system image to succeed.
     spi_flash_munmap(firmware_mmap_handle);
     firmware_is_mapped = false;
-    FAIL(QUOTA_EXCEEDED);  // Quota is 1.
+    FAIL(QUOTA_EXCEEDED);
   }
 
   const esp_partition_t* current_partition = esp_ota_get_running_partition();
   if (current_partition == null) FAIL(ERROR);
 
-  // On the ESP32, it is beneficial to map the partition in as instructions
-  // because there is a larger virtual address space for that.
   esp_partition_mmap_memory_t memory = ESP_PARTITION_MMAP_DATA;
 #if defined(CONFIG_IDF_TARGET_ESP32)
   memory = ESP_PARTITION_MMAP_INST;
@@ -2615,6 +2966,26 @@ PRIMITIVE(firmware_map) {
       current_partition->size,
       const_cast<uint8*>(reinterpret_cast<const uint8*>(mapped_to)));
   return proxy;
+#elif defined(TOIT_EC618)
+  if (bytes != process->null_object()) {
+    return bytes;
+  }
+
+  // On EC618 the firmware is the active VM slot. firmware.map presents it as its
+  // canonical image — table-first and un-relocated — so the SHA and delta-OTA
+  // are the same regardless of which slot is live; the dual-slot relocation is
+  // hidden in SlotFirmware (primitive_ec618.cc / slot_reloc_ec618.*). The proxy
+  // carries the slot's XIP base as a valid-but-unread external address; the
+  // firmware_mapping_at/copy primitives read canonical bytes through the view.
+  ByteArray* proxy = process->object_heap()->allocate_proxy();
+  if (proxy == null) FAIL(ALLOCATION_FAILED);
+  uint8* base = null;
+  uint32 canonical_size = ec618_active_firmware_open(&base);
+  if (canonical_size == 0) FAIL(ERROR);
+  proxy->set_external_address(canonical_size, base);
+  return proxy;
+#else
+  return bytes;
 #endif
 }
 
@@ -2625,21 +2996,43 @@ PRIMITIVE(firmware_unmap) {
   spi_flash_munmap(firmware_mmap_handle);
   firmware_is_mapped = false;
   proxy->clear_external_address();
+#elif defined(TOIT_EC618)
+  ARGS(ByteArray, proxy);
+  proxy->clear_external_address();
 #endif
   return process->null_object();
 }
 
-PRIMITIVE(firmware_mapping_at) {
-  ARGS(Instance, receiver, int, index);
-  word offset = Smi::value(receiver->at(1));
-  word size = Smi::value(receiver->at(2));
-  if (index < 0 || index >= size) FAIL(OUT_OF_BOUNDS);
-
-  Blob input;
-  if (!receiver->at(0)->byte_content(process->program(), &input, STRINGS_OR_BYTE_ARRAYS)) {
+// Extracts the backing bytes, the offset, and the size of a firmware
+// mapping, and checks that the mapping lies within the backing bytes.
+// Returns null on success, and an error otherwise.
+static Object* firmware_mapping_fields(Process* process, Instance* receiver, Blob* input, word* offset, word* size) {
+  Object* offset_object = receiver->at(1);
+  Object* size_object = receiver->at(2);
+  if (!is_smi(offset_object) || !is_smi(size_object)) FAIL(WRONG_OBJECT_TYPE);
+  if (!receiver->at(0)->byte_content(process->program(), input, STRINGS_OR_BYTE_ARRAYS)) {
     FAIL(WRONG_OBJECT_TYPE);
   }
+  *offset = Smi::value(offset_object);
+  *size = Smi::value(size_object);
+  if (*offset < 0 || *size < 0 || *size > input->length() - *offset) FAIL(OUT_OF_BOUNDS);
+  return null;
+}
 
+PRIMITIVE(firmware_mapping_at) {
+  ARGS(Instance, receiver, int, index);
+  Blob input;
+  word offset;
+  word size;
+  Object* error = firmware_mapping_fields(process, receiver, &input, &offset, &size);
+  if (error != null) return error;
+  if (index < 0 || index >= size) FAIL(OUT_OF_BOUNDS);
+
+#ifdef TOIT_EC618
+  // The canonical byte is computed by the active-slot view (un-relocated),
+  // not read from the proxy's external address.
+  return Smi::from(ec618_active_firmware_at(static_cast<uint32>(offset + index)));
+#else
   // Firmware is potentially mapped into memory that only allow word
   // access. We read the full word before masking and shifting. This
   // asssumes that we're running on a little endian platform.
@@ -2647,33 +3040,42 @@ PRIMITIVE(firmware_mapping_at) {
   const uint32* words = reinterpret_cast<const uint32*>(input.address());
   uint32 shifted = words[index >> 2] >> ((index & 3) << 3);
   return Smi::from(shifted & 0xff);
+#endif
 }
 
 PRIMITIVE(firmware_mapping_copy) {
-  ARGS(Instance, receiver, word, from, word, to, ByteArray, into, word, index);
+  ARGS(Instance, receiver, word, from, word, to, MutableBlob, output, word, index);
   if (index < 0) FAIL(OUT_OF_BOUNDS);
-  word offset = Smi::value(receiver->at(1));
-  word size = Smi::value(receiver->at(2));
+  Blob input;
+  word offset;
+  word size;
+  Object* error = firmware_mapping_fields(process, receiver, &input, &offset, &size);
+  if (error != null) return error;
   if (!Utils::is_aligned(from + offset, sizeof(uint32)) ||
       !Utils::is_aligned(to + offset, sizeof(uint32))) FAIL(INVALID_ARGUMENT);
   if (from > to || from < 0 || to > size) FAIL(OUT_OF_BOUNDS);
 
-  Blob input;
-  if (!receiver->at(0)->byte_content(process->program(), &input, STRINGS_OR_BYTE_ARRAYS)) {
-    FAIL(WRONG_OBJECT_TYPE);
-  }
+  word bytes = to - from;
+  if (index + bytes > output.length()) FAIL(OUT_OF_BOUNDS);
 
+#ifdef TOIT_EC618
+  // Copy canonical (un-relocated) bytes through the active-slot view. The
+  // window is word-aligned (checked above), so the body sub-window is too.
+  if (!ec618_active_firmware_copy(static_cast<uint32>(from + offset),
+                                  static_cast<uint32>(to + offset),
+                                  output.address() + index)) {
+    FAIL(INVALID_ARGUMENT);
+  }
+#else
   // Firmware is potentially mapped into memory that only allow word
   // access. We use an IRAM safe memcpy alternative that guarantees
   // always reading whole words to avoid issues with this.
-  ByteArray::Bytes output(into);
-  word bytes = to - from;
-  if (index + bytes > output.length()) FAIL(OUT_OF_BOUNDS);
   iram_safe_memcpy(output.address() + index, input.address() + from + offset, bytes);
+#endif
   return Smi::from(index + bytes);
 }
 
-#ifdef TOIT_ESP32
+#if defined(TOIT_ESP32) || defined(TOIT_EC618)
 PRIMITIVE(rtc_user_bytes) {
   uint8* rtc_memory = RtcMemory::user_data_address();
   ByteArray* result = process->object_heap()->allocate_external_byte_array(
@@ -2717,6 +3119,11 @@ PRIMITIVE(hostname) {
   char* dot = strchr(buffer, '.');
   if (dot != null) *dot = '\0';
   return process->allocate_string_or_error(buffer);
+#elif defined(TOIT_EC618)
+  return process->allocate_string_or_error("ec618");
+#elif defined(TOIT_ZEPHYR)
+  return process->allocate_string_or_error(CONFIG_BOARD);
+
 #else
 #error "Unsupported platform"
 #endif

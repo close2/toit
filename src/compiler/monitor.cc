@@ -13,6 +13,8 @@
 // The license can be found in the file `LICENSE` in the top level
 // directory of this repository.
 
+#include "zone.h"
+
 #include "lambda.h"
 #include "list.h"
 #include "set.h"
@@ -33,25 +35,49 @@ class MonitorVisitor : public ReplacingVisitor {
     // Transform the original body into a block.
     // All references to parameters will increase the block-depth so they are
     //   accessed correctly.
+    // A `return` of the method body (not inside a nested block or lambda)
+    // becomes the exit of the monitor block with its value, so it does not
+    // unwind through `locked_`'s try/finally (a non-local return); the
+    // method returns what `locked_` returns. Falling off the end of the
+    // body exits the block with null.
+    code_depth_ = 0;
     auto blocked_body = visit(node->body())->as_Expression();
     parameters_.clear();
-    auto code = _new Code(Symbol::synthetic("<monitor-block>"),
+    ListBuilder<Expression*> sequence;
+    sequence.add(blocked_body);
+    sequence.add(zone_new<LiteralNull>(node->range()));
+    auto code = zone_new<Code>(Symbol::synthetic("<monitor-block>"),
                           List<Parameter*>(),
-                          blocked_body,
+                          zone_new<Sequence>(sequence.build(), node->range()),
                           true,  // It's a block.
                           node->range());
 
     // Build call to `locked_` instance method:
     //
-    //  locked_: <blocked method-body>
-    auto this_reference = _new ir::ReferenceLocal(node->parameters()[0], 0, node->range());
+    //  return locked_: <blocked method-body>
+    auto this_reference = zone_new<ir::ReferenceLocal>(node->parameters()[0], 0, node->range());
     CallBuilder call_builder(node->range());
     call_builder.add_argument(code, Symbol::invalid());
-    auto dot = _new ir::Dot(this_reference, Symbols::locked_);
+    auto dot = zone_new<ir::Dot>(this_reference, Symbols::locked_);
     // The optimizer will make this a static call.
     auto lock_call = call_builder.call_instance(dot);
-    node->replace_body(lock_call);
+    node->replace_body(zone_new<Return>(lock_call, -1, node->range()));
     return node;
+  }
+
+  Node* visit_Code(Code* node) {
+    code_depth_++;
+    auto result = ReplacingVisitor::visit_Code(node);
+    code_depth_--;
+    return result;
+  }
+
+  Node* visit_Return(Return* node) {
+    auto result = ReplacingVisitor::visit_Return(node);
+    if (code_depth_ == 0 && node->depth() == -1) {
+      return zone_new<Return>(node->value(), 0, node->range());
+    }
+    return result;
   }
 
   Method* visit_Method(Method* node) {
@@ -62,7 +88,7 @@ class MonitorVisitor : public ReplacingVisitor {
   ReferenceLocal* visit_ReferenceLocal(ReferenceLocal* node) {
     auto target = node->target();
     if (target->is_Parameter() && parameters_.contains(target->as_Parameter())) {
-      return _new ir::ReferenceLocal(target, node->block_depth() + 1, node->range());
+      return zone_new<ir::ReferenceLocal>(target, node->block_depth() + 1, node->range());
     }
     return node;
   }
@@ -72,13 +98,14 @@ class MonitorVisitor : public ReplacingVisitor {
     ASSERT(new_assig == node);
     auto local = node->local();
     if (local->is_Parameter() && parameters_.contains(local->as_Parameter())) {
-      return _new ir::AssignmentLocal(local, node->block_depth() + 1, node->right(), node->range());
+      return zone_new<ir::AssignmentLocal>(local, node->block_depth() + 1, node->right(), node->range());
     }
     return node;
   }
 
  private:
   UnorderedSet<Parameter*> parameters_;
+  int code_depth_ = 0;
 };
 
 void add_monitor_locks(ir::Program* program) {

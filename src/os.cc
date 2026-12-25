@@ -17,13 +17,24 @@
 
 #include <errno.h>
 #include <limits.h>
+#if !defined(TOIT_EC618) && !defined(TOIT_ZEPHYR)
 #include <pthread.h>
-#include <stdlib.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#endif
+#include <stdlib.h>
 #include <time.h>
 
 #include "utils.h"
+
+#ifdef TOIT_EC618
+extern "C" {
+  #include <stdio.h>
+  #include "cmsis_os2.h"
+  #include "osasys.h"
+  void slpManAonWdtFeed(void);
+}
+#endif
 
 #ifndef TIMEVAL_TO_TIMESPEC
 #define TIMEVAL_TO_TIMESPEC(tv, ts) {                   \
@@ -67,17 +78,27 @@ void OS::timespec_increment(timespec* ts, int64 ns) {
   if (ts->tv_nsec >= ns_per_second) {
     ts->tv_nsec -= ns_per_second;
     ts->tv_sec++;
+  } else if (ts->tv_nsec < 0) {
+    ts->tv_nsec += ns_per_second;
+    ts->tv_sec--;
   }
   ASSERT(ts->tv_nsec >= 0);
   ASSERT(ts->tv_nsec < ns_per_second);
 }
 
+#if defined(TOIT_EC618) || defined(TOIT_ZEPHYR)
+bool OS::monotonic_gettime(int64* timestamp) {
+  *timestamp = OS::get_system_time();
+  return true;
+}
+#else
 bool OS::monotonic_gettime(int64* timestamp) {
   struct timespec time{};
   if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) return false;
   *timestamp = (time.tv_sec * 1000000LL) + (time.tv_nsec / 1000LL);
   return true;
 }
+#endif
 
 static int64 monotonic_adjustment = 0;
 
@@ -98,6 +119,37 @@ void OS::reset_monotonic_time() {
   monotonic_adjustment = timestamp;
 }
 
+void OS::feed_watchdog() {
+#if defined(TOIT_EC618) && CONFIG_TOIT_EC618_VM_WATCHDOG
+  // The vendor idle task feeds the AON watchdog through xpmuEnterTickless.
+  // A healthy CPU-bound VM can keep that idle task from running. Service the
+  // platform watchdog from the scheduler too; application deadlines remain
+  // the responsibility of watchdog_ec618.cc. Calls are serialized by the
+  // scheduler mutex. Throttle the slow-clock register access to once a second.
+  static uint32_t last_feed = 0;
+  uint32_t now = osKernelGetTickCount();
+  if (static_cast<uint32_t>(now - last_feed) < 1000) return;
+  last_feed = now;
+  slpManAonWdtFeed();
+#endif
+}
+
+#ifdef TOIT_EC618
+bool OS::get_real_time(struct timespec* time) {
+  utc_timer_value_t* utc = OsaSystemTimeReadRamUtc();
+  if (utc == null || utc->UTCsecs == 0) {
+    // RTC not set yet — fall back to monotonic time.
+    int64 timestamp = 0;
+    if (!monotonic_gettime(&timestamp)) return false;
+    time->tv_sec = timestamp / 1000000LL;
+    time->tv_nsec = (timestamp % 1000000LL) * 1000LL;
+    return true;
+  }
+  time->tv_sec = utc->UTCsecs;
+  time->tv_nsec = utc->UTCms * 1000000LL;
+  return true;
+}
+#elif !defined(TOIT_ZEPHYR)
 bool OS::get_real_time(struct timespec* time) {
   if (clock_gettime(CLOCK_REALTIME, time) == 0) return true;
 
@@ -117,6 +169,7 @@ bool OS::get_real_time(struct timespec* time) {
   TIMEVAL_TO_TIMESPEC(&timeofday, time);
   return true;
 }
+#endif
 
 AlignedMemoryBase::~AlignedMemoryBase() {}
 
@@ -138,7 +191,7 @@ AlignedMemory::~AlignedMemory() {
   }
 }
 
-#ifndef TOIT_FREERTOS
+#ifndef TOIT_EMBEDDED
 
 OS::HeapMemoryRange OS::single_range_ = { 0 };
 
@@ -261,6 +314,6 @@ OS::HeapMemoryRange OS::get_heap_memory_range() {
   return single_range_;
 }
 
-#endif  // ndef TOIT_FREERTOS
+#endif  // ndef TOIT_EMBEDDED
 
 } // namespace toit

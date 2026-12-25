@@ -29,6 +29,8 @@ namespace toit {
   fn(EthernetEvents)                    \
   fn(EthernetIpEvents)                  \
   fn(SpiDevice)                         \
+  fn(SpiTargetResource)                 \
+  fn(SpiBufferTargetResource)           \
   fn(X509Certificate)                   \
   fn(AesContext)                        \
   fn(FlashRegion)                       \
@@ -43,11 +45,15 @@ namespace toit {
   fn(Zlib)                              \
   fn(UartResource)                      \
   fn(StdinResource)                     \
+  fn(TerminalModeResource)              \
+  fn(TerminalResizeResource)            \
   fn(GpioResource)                      \
   fn(GpioPinResource)                   \
   fn(GpioChipResource)                  \
   fn(I2cBusResource)                    \
   fn(I2cDeviceResource)                 \
+  fn(I2cRegisterTargetResource)         \
+  fn(I2cTargetResource)                 \
   fn(I2sResource)                       \
   fn(SpiResource)                       \
   fn(AdcResource)                       \
@@ -55,6 +61,7 @@ namespace toit {
   fn(PcntUnitResource)                  \
   fn(PcntChannelResource)               \
   fn(PwmResource)                       \
+  fn(OneWireResource)                   \
   fn(TouchResource)                     \
   fn(RmtResource)                       \
   fn(RmtSyncManagerResource)            \
@@ -71,6 +78,7 @@ namespace toit {
   fn(EspNowResource)                    \
   fn(MbedTlsSocket)                     \
   fn(RsaGenerationResource)             \
+  fn(CellularEvents)                    \
 
 // When adding a class make sure that they all are subclasses of
 // the BleCallbackResource. If it isn't update the Min/MaxTag below.
@@ -80,6 +88,7 @@ namespace toit {
   fn(BleCentralManagerResource)         \
   fn(BlePeripheralManagerResource)      \
   fn(BleRemoteDeviceResource)           \
+  fn(BleGattAttributeResource)          \
   fn(BleServiceResource)                \
 
 #define BLE_READ_WRITE_CLASSES_DO(fn)   \
@@ -88,11 +97,14 @@ namespace toit {
 
 #define RESOURCE_GROUP_CLASSES_DO(fn)   \
   fn(SimpleResourceGroup)               \
+  fn(AdcResourceGroup)                  \
   fn(DacResourceGroup)                  \
   fn(GpioResourceGroup)                 \
   fn(I2cResourceGroup)                  \
+  fn(I2cTargetResourceGroup)            \
   fn(I2sResourceGroup)                  \
   fn(SpiResourceGroup)                  \
+  fn(SpiTargetResourceGroup)            \
   fn(SpiFlashResourceGroup)             \
   fn(SignalResourceGroup)               \
   fn(SocketResourceGroup)               \
@@ -104,6 +116,7 @@ namespace toit {
   fn(UdpResourceGroup)                  \
   fn(UartResourceGroup)                 \
   fn(StdinResourceGroup)                \
+  fn(TerminalResizeResourceGroup)       \
   fn(RmtResourceGroup)                  \
   fn(WifiResourceGroup)                 \
   fn(EthernetResourceGroup)             \
@@ -115,8 +128,11 @@ namespace toit {
   fn(X509ResourceGroup)                 \
   fn(PcntUnitResourceGroup)             \
   fn(PwmResourceGroup)                  \
+  fn(OneWireResourceGroup)              \
   fn(TouchResourceGroup)                \
   fn(EspNowResourceGroup)               \
+  fn(CellularResourceGroup)             \
+  fn(UnixSocketResourceGroup)           \
 
 #define MAKE_ENUM(name)                 \
   name##Tag,                            \

@@ -27,6 +27,9 @@ It must be possible to encode the $message with the built-in
   message encoder. Throws "NESTING_TOO_DEEP" for deep or cyclic
   data structures or a serialization error for unserializable
   messages.
+
+Throws "PERMISSION_DENIED" for $SYSTEM-TERMINATED_ and $SYSTEM-SPAWNED_.
+  Only the VM sends these messages.
 */
 process-send_ pid/int type/int message -> bool:
   #primitive.core.process-send:
@@ -67,6 +70,18 @@ clear-system-message-handler_ type/int:
 /** Flag to track if we're currently processing messages. */
 is-processing-messages_ := false
 
+/**
+The RPC reply that is being handled, until its handler has finished.
+
+A reply handler that runs out of memory (it could not grow its stack or
+  allocate) would lose the reply: it was already taken from the mailbox,
+  and its caller, which is not necessarily the task that processes the
+  messages, would wait forever. The next call of $process-messages_ handles
+  a reply that is still here again, before any other message. Handling a
+  reply twice is harmless: the second time, no call waits for it.
+*/
+pending-rpc-reply_/Array_? := null
+
 // We cache a message processor, so we don't have to keep allocating
 // new tasks for processing messages all the time.
 message-processor_/MessageProcessor_ := MessageProcessor_ null
@@ -79,12 +94,24 @@ If we're already processing messages in another task, there is
 */
 process-messages_:
   if is-processing-messages_: return
+  // Without messages the loop below would do nothing (and need no try).
+  if not pending-rpc-reply_ and not task-has-messages_: return
   is-processing-messages_ = true
 
   try:
+    pending := pending-rpc-reply_
+    if pending:
+      critical-do --no-respect-deadline:
+        MessageProcessor_.invoke-handler SYSTEM-RPC-REPLY_ pending
+      pending-rpc-reply_ = null
     while task-has-messages_:
       message := task-receive-message_
+      // Recorded before anything else that can run out of memory.
+      if message is Array_ and message[0] == SYSTEM-RPC-REPLY_:
+        pending-rpc-reply_ = message
       if message is __Monitor__:
+        // Runs inline and must not block: this loop is the only reader
+        // of the messages, including the ones that would unblock it.
         message.notify_
         continue
       else if not message:
@@ -102,6 +129,7 @@ process-messages_:
           type := message[0]
           if type == SYSTEM-RPC-REQUEST_ or type == SYSTEM-RPC-REPLY_:
             MessageProcessor_.invoke-handler type message
+            pending-rpc-reply_ = null
           else:
             processor := message-processor_
             if not processor.run message:
@@ -150,7 +178,24 @@ monitor MessageProcessor_:
     gid ::= message[1]
     pid ::= message[2]
     arguments ::= message[3]
-    handler.on-message type gid pid arguments
+    // The message comes from another process. An exception in its handler
+    // must not unwind the task that happens to process the messages: that
+    // would let any process that can send to us kill one of our tasks (and
+    // with it this process).
+    exception := catch --trace: handler.on-message type gid pid arguments
+    // A reply handler that ran out of memory (it could not grow its stack or
+    // allocate) did not deliver the reply. It stays in $pending-rpc-reply_,
+    // and the next round of message processing handles it again. The
+    // exception goes to the task that processes the messages, as the
+    // OUT_OF_MEMORY of a message that can't be decoded does: it gives that
+    // task the chance to release memory (and fails the call, if that task is
+    // the caller). The reply handler drops malformed replies without
+    // throwing, so it only fails when this process is out of memory.
+    if type == SYSTEM-RPC-REPLY_
+        and (exception == "OUT_OF_MEMORY"
+            or exception == "ALLOCATION_FAILED"
+            or exception == "MALLOC_FAILED"):
+      throw exception
 
   run message/Array_ -> bool:
     if message_ or not task_: return false

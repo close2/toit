@@ -21,7 +21,9 @@
 
 #include <esp_wifi.h>
 #include <esp_event.h>
+#if defined(CONFIG_TOIT_ENABLE_IP)
 #include <esp_netif.h>
+#endif
 #include <esp_now.h>
 #include <esp_log.h>
 
@@ -206,6 +208,8 @@ static esp_now_send_status_t tx_status;
 // of whether there is already one in the queue or not). If there are two events in
 // the queue, we will never add a receive event, as there is already one in the queue.
 const int kEventQueueSize = 3;
+static_assert(kEventQueueSize <= ESPNOW_EVENT_QUEUE_SIZE,
+              "Increase ESPNOW_EVENT_QUEUE_SIZE");
 static QueueHandle_t event_queue;
 
 // This function is registered as callback and will then be called on the high-priority WiFi task.
@@ -475,6 +479,7 @@ static wifi_phy_mode_t map_toit_mode_to_esp_idf_mode(int toit_mode) {
 MODULE_IMPLEMENTATION(espnow, MODULE_ESPNOW)
 
 PRIMITIVE(init) {
+#if defined(CONFIG_TOIT_ENABLE_IP)
   // Not clear whether we should keep this call to esp_netif_init.
   // The lwip thread is supposed to do this (and normally does so).
   // However, it doesn't seem to be guaranteed.
@@ -482,6 +487,7 @@ PRIMITIVE(init) {
   // not clear whether it is thread-safe...
   esp_err_t err = esp_netif_init();
   if (err != ESP_OK) return Primitive::os_error(err, process);
+#endif
 
   ByteArray* proxy = process->object_heap()->allocate_proxy();
   if (proxy == null) FAIL(ALLOCATION_FAILED);
@@ -526,13 +532,18 @@ PRIMITIVE(create) {
     return init_result;
   }
 
-  group->register_resource(resource);
-  proxy->set_external_address(resource);
-
+  // Set the channel before registering the resource: on an error the
+  // resource is deleted, as above. Registered first, a failed call (an
+  // out-of-memory error included, after which the primitive is called
+  // again from the start) left a second resource behind.
   esp_err_t err = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
   if (err != ESP_OK) {
+    delete resource;
     return Primitive::os_error(err, process);
   }
+
+  group->register_resource(resource);
+  proxy->set_external_address(resource);
 
   return proxy;
 }

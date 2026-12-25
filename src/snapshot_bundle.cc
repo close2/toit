@@ -13,8 +13,6 @@
 // The license can be found in the file `LICENSE` in the top level
 // directory of this repository.
 
-#include "top.h"
-#include "uuid.h"
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
 #include <mbedtls/sha256.h>
 #if MBEDTLS_VERSION_MAJOR >= 3
@@ -22,7 +20,10 @@
 #include <mbedtls/compat-2.x.h>
 #endif
 
-#ifndef TOIT_FREERTOS
+#include "top.h"
+#include "uuid.h"
+
+#ifndef TOIT_EMBEDDED
 
 #include "snapshot_bundle.h"
 #include "ar.h"
@@ -136,7 +137,9 @@ Snapshot SnapshotBundle::snapshot() {
   ar::MemoryReader reader(buffer_, size_);
   ar::File file;
   int status = reader.find("snapshot", &file);
-  if (status != 0) FATAL("Invalid SnapshotBundle");
+  // Bundles can come from untrusted sources. Reading an invalid snapshot
+  // yields an invalid image.
+  if (status != 0) return Snapshot::invalid();
   return Snapshot(file.content(), file.byte_size);
 }
 
@@ -152,6 +155,7 @@ bool SnapshotBundle::uuid(uint8* buffer_16) const {
 SnapshotBundle SnapshotBundle::stripped() const {
   List<uint8> snapshot_bytes;
   const char* sdk_version = null;
+  Defer free_sdk_version { [&] { free(const_cast<char*>(sdk_version)); } };
   ar::MemoryReader reader(buffer_, size_);
   ar::File file;
   while (reader.next(&file) == 0) {
@@ -165,6 +169,7 @@ SnapshotBundle SnapshotBundle::stripped() const {
       char* buffer = unvoid_cast<char*>(malloc(sdk_len + 1));
       memcpy(buffer, file.content(), sdk_len);
       buffer[sdk_len] = '\0';
+      free(const_cast<char*>(sdk_version));
       sdk_version = buffer;
     }
   }
@@ -221,4 +226,4 @@ bool SnapshotBundle::write_to_file(const char* bundle_filename, bool silent) {
 
 } // namespace toit
 
-#endif  // TOIT_FREERTOS
+#endif  // TOIT_EMBEDDED

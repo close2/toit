@@ -13,14 +13,17 @@
 // The license can be found in the file `LICENSE` in the top level
 // directory of this repository.
 
+// Define before every header so 32-bit POSIX hosts use 64-bit directory offsets.
 #define _FILE_OFFSET_BITS 64
+
+#include "top.h"
 
 #include "primitive_file.h"
 #include "primitive.h"
 #include "process.h"
 #include "objects_inline.h"
 
-#if defined(TOIT_POSIX) || defined(TOIT_FREERTOS)
+#if defined(TOIT_POSIX) || defined(TOIT_ESP32)
 
 #include <dirent.h>
 #include <errno.h>
@@ -96,7 +99,10 @@ PRIMITIVE(read_file_content_posix) {
       close(fd);
       FAIL(ERROR);
     }
-    if (n == 0) FAIL(INVALID_ARGUMENT);  // File changed size?
+    if (n == 0) {
+      close(fd);
+      FAIL(INVALID_ARGUMENT);  // File changed size?
+    }
     position += n;
   }
   close(fd);
@@ -285,7 +291,11 @@ PRIMITIVE(read) {
     ssize_t bytes_read = read(fd, buffer + buffer_fullness, SIZE - buffer_fullness);
     if (bytes_read < 0) {
       if (errno == EINTR) continue;
+      // The bytes read so far are returned; the next call reports the
+      // error. Reported now, they would be lost.
+      if (buffer_fullness > 0) break;
       if (errno == EINVAL || errno == EISDIR || errno == EBADF) FAIL(INVALID_ARGUMENT);
+      FAIL(ERROR);
     }
     buffer_fullness += bytes_read;
     if (bytes_read == 0) break;
@@ -409,10 +419,10 @@ const long kToitNow = (1l << 30) - 1l;  // Special value for now.
 const long kToitNoTime = (1l << 30) - 2l;  // Special value for no time change.
 
 PRIMITIVE(update_times) {
+#ifndef TOIT_FREERTOS
   // Seconds-since-epoch exceed Smi range on 32-bit hosts (Smi max is ~1.07e9,
   // current epoch is ~1.78e9), so we take them as int64.
   ARGS(cstring, path, int64, atime_sec, int, atime_nsec, int64, mtime_sec, int, mtime_nsec);
-#ifndef TOIT_FREERTOS
   if (atime_nsec == kToitNow) {
     if (atime_sec != 0) FAIL(INVALID_ARGUMENT);
     atime_nsec = UTIME_NOW;
@@ -596,10 +606,8 @@ PRIMITIVE(realpath) {
     FAIL(ERROR);
   }
   String* result = process->allocate_string(c_result);
-  if (result == null) {
-    free(c_result);
-    FAIL(ALLOCATION_FAILED);
-  }
+  free(c_result);
+  if (result == null) FAIL(ALLOCATION_FAILED);
   return result;
 #endif // TOIT_FREERTOS
 }
@@ -622,4 +630,4 @@ PRIMITIVE(cwd) {
 }
 
 }
-#endif  // Linux and BSD.
+#endif  // !TOIT_EC618 && (TOIT_POSIX || TOIT_FREERTOS)

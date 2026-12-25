@@ -10,7 +10,14 @@ May throw if the captured variables can't be serialized.
 */
 spawn lambda/Lambda --priority/int?=null -> Process:
   priority = priority or -1
-  pid := process-spawn_ priority lambda.method_ lambda.arguments_
+  arguments := lambda.arguments_
+  // A lambda that captures one value stores that value directly, unless it
+  //   is an array (see $lambda__). The new process takes an array as the
+  //   captured values, but the message encoding turns lists and list slices
+  //   into arrays, so a single captured list must be wrapped here.
+  if arguments is List and arguments is not Array_:
+    arguments = create-array_ arguments
+  pid := process-spawn_ priority lambda.method_ arguments
   return Process_ pid
 
 interface Process:
@@ -68,6 +75,15 @@ process-spawn_ priority method arguments -> int:
 
 process-current-id_ -> int:
   #primitive.core.process-current-id
+
+// The id of the system process, which receives messages sent to negative
+// process ids. It is not necessarily zero: external processes registered
+// before boot take the first ids. The value never changes while the
+// system process runs, so it is computed once.
+SYSTEM-PROCESS-ID_ ::= process-system-id_
+
+process-system-id_ -> int:
+  #primitive.core.process-system-id
 
 process-get-priority_ pid/int -> int:
   #primitive.core.process-get-priority
