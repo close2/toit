@@ -32,11 +32,10 @@ statemachine   Connection   implements Closable:
             work:
                 link.get: become busy (it + 1)
                 if link.done: become idle
-                else: become (idle)
+                else: become busy 0
         state busy count/int:
-        is-online: return true
+            is-online: return true
         state done:
-          // Nothing to do.
     wait-online -> none: await: is-online
 
 statemachine Small:

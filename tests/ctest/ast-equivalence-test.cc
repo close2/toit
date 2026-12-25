@@ -12,6 +12,7 @@
 #include "../../src/compiler/scanner.h"
 #include "../../src/compiler/sources.h"
 #include "../../src/compiler/symbol_canonicalizer.h"
+#include "../../src/compiler/zone.h"
 #include "../../src/top.h"
 #include "format-test-support.h"
 
@@ -85,6 +86,33 @@ static void test_ast_equivalence(SourceManager* sources) {
       sources,
       "main: return Foo.bar\n",
       "main: return (Foo).bar\n");
+
+  // Statemachines.
+  expect_equivalent(
+      sources,
+      "statemachine M:\n  e -> none:\n  initial state a: e: become b (1)\n  state b x/int:\n",
+      "statemachine M:\n  e -> none:\n  initial state a:\n    e:\n      become b 1\n  state b\n      x/int\n  :\n");
+  expect_different(
+      sources,
+      "statemachine M:\n  initial state a:\n  state b:\n",
+      "statemachine M:\n  state a:\n  initial state b:\n");
+  expect_different(
+      sources,
+      "statemachine M:\n  initial state a:\n  state b x:\n",
+      "statemachine M:\n  initial state a:\n  state b y:\n");
+  expect_different(
+      sources,
+      "statemachine M:\n  initial state a:\n    initial state b:\n",
+      "statemachine M:\n  initial state a:\n  state b:\n");
+  expect_different(
+      sources,
+      "statemachine M:\n  initial state a: e: become a\n",
+      "statemachine M:\n  initial state a: e: become b\n");
+  // This calls a method with the name `become`.
+  expect_different(
+      sources,
+      "statemachine M:\n  initial state a: e: become a\n",
+      "statemachine M:\n  initial state a: e: become (a)\n");
 }
 
 } // namespace compiler
@@ -93,6 +121,7 @@ static void test_ast_equivalence(SourceManager* sources) {
 int main(int argc, char** argv) {
   toit::throwing_new_allowed = true;
   ASSERT(argc == 2);
+  toit::compiler::Zone zone;
 
   toit::compiler::FilesystemLocal filesystem;
   toit::compiler::SourceManager sources(&filesystem);

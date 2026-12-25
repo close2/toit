@@ -13,6 +13,7 @@
 #include "../../src/compiler/scanner.h"
 #include "../../src/compiler/sources.h"
 #include "../../src/compiler/symbol_canonicalizer.h"
+#include "../../src/compiler/zone.h"
 #include "../../src/top.h"
 #include "format-test-support.h"
 
@@ -102,6 +103,7 @@ static void test_format_source(Source* source,
 int main(int argc, char** argv) {
   toit::throwing_new_allowed = true;
   ASSERT(argc == 2);
+  toit::compiler::Zone zone;
 
   toit::compiler::FilesystemLocal filesystem;
   toit::compiler::SourceManager sources(&filesystem);
