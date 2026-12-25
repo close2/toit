@@ -22,6 +22,7 @@
 #include "token.h"
 #include "sources.h"
 #include "selector.h"
+#include "statemachine_kind.h"
 #include "symbol.h"
 
 namespace toit {
@@ -598,6 +599,9 @@ class MethodInfo : public NodeInfo {
     return kind_ == FIELD_INITIALIZER;
   }
 
+  StateMachineKind statemachine_kind() const { return statemachine_kind_; }
+  void set_statemachine_kind(StateMachineKind kind) { statemachine_kind_ = kind; }
+
  private:
   const Symbol name_;
   ClassView holder_;
@@ -618,6 +622,7 @@ class MethodInfo : public NodeInfo {
 
   List<ParameterView> parameters_;
   ExpressionView body_;
+  StateMachineKind statemachine_kind_ = StateMachineKind::NONE;
 
   static bool _parameters_have_correct_index(List<ParameterView> parameters);
 
@@ -1375,9 +1380,26 @@ class DotInfo : public NodeInfo {
 
   void replace_receiver(ExpressionView new_receiver) { receiver_ = new_receiver; }
 
+  /// How a method of a statemachine is called. Same as `ir::Dot::EventMode`.
+  enum EventMode {
+    PLAIN,
+    IN_EVENT,
+    NEW_EVENT,
+    STATE_MEMBER,
+  };
+  EventMode event_mode() const { return event_mode_; }
+  void set_event_mode(EventMode mode) { event_mode_ = mode; }
+
+  /// The member that is called, if the resolver knows it.
+  /// Only set inside of statemachines. Overrides must be taken into account.
+  MethodView member() const { return member_; }
+  void set_member(MethodView member) { member_ = member; }
+
  private:
   ExpressionView receiver_;
   Symbol selector_;
+  EventMode event_mode_ = PLAIN;
+  MethodView member_ = null;
 };
 
 /// The target of an LSP operation, such as completion.

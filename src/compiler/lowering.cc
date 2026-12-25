@@ -160,6 +160,7 @@ class Lowering : public resolution::Visitor {
           static_cast<ir::Method::MethodKind>(method->kind()), range, outline);
     }
     nodes_[method] = result;
+    result->set_statemachine_kind(method->statemachine_kind());
     result->replace_return_type(lower_type(method->return_type()));
     if (method->does_not_return()) result->mark_does_not_return();
     if (method->is_runtime_method()) result->mark_runtime_method();
@@ -327,7 +328,10 @@ class Lowering : public resolution::Visitor {
   }
 
   void visit_Dot(resolution::DotView node) override {
-    result_ = zone_new<ir::Dot>(lower(node->receiver()), node->selector());
+    auto result = zone_new<ir::Dot>(lower(node->receiver()), node->selector());
+    result->set_event_mode(static_cast<ir::Dot::EventMode>(node->event_mode()));
+    result->set_member(lower(node->member()));
+    result_ = result;
   }
 
   void visit_LspSelectionDot(resolution::LspSelectionDotView node) override {

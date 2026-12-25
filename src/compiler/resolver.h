@@ -16,6 +16,7 @@
 #pragma once
 
 #include "ast_resolution.h"
+#include <deque>
 #include <vector>
 #include <functional>
 
@@ -32,6 +33,7 @@
 namespace toit {
 namespace compiler {
 
+class ClassScope;
 class Diagnostics;
 class Scope;
 class Lsp;
@@ -122,6 +124,8 @@ class Resolver {
   Lsp* lsp_;
   ToitdocRegistry* toitdocs_;
   UnorderedMap<resolution::NodeView, ast::Node*> ir_to_ast_map_;
+  // The classes that statemachines were translated to.
+  UnorderedMap<ast::Class*, resolution::ClassView> state_classes_;
   std::vector<resolution::AssignmentGlobalView> global_assignments_;
   std::vector<ShowExportReference> show_export_references_;
   std::vector<ClassHierarchyReference> class_hierarchy_references_;
@@ -175,6 +179,9 @@ class Resolver {
   void resolve_fill_classes(Module* module,
                             Module* entry_module,
                             Module* core_module);
+  ClassScope* create_class_scope(resolution::ClassView klass,
+                                 ModuleScope* module_scope,
+                                 std::deque<ClassScope>* scopes);
   void resolve_fill_class(resolution::ClassView klass,
                           ModuleScope* module_scope,
                           Module* entry_module,

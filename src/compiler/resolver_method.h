@@ -57,6 +57,7 @@ class MethodResolver : public ast::Visitor {
                  resolution::ClassView holder,
                  Scope* scope,
                  UnorderedMap<resolution::NodeView, ast::Node*>* ir_to_ast_map,
+                 UnorderedMap<ast::Class*, resolution::ClassView>* state_classes,
                  Module* entry_module,
                  Module* core_module,
                  Lsp* lsp,
@@ -65,6 +66,7 @@ class MethodResolver : public ast::Visitor {
       : method_(method)
       , holder_(holder)
       , ir_to_ast_map_(ir_to_ast_map)
+      , state_classes_(state_classes)
       , entry_module_(entry_module)
       , core_module_(core_module)
       , lsp_(lsp)
@@ -77,6 +79,11 @@ class MethodResolver : public ast::Visitor {
       , current_lambda_(null)
       , loop_status_(NO_LOOP)
       , loop_block_depth_(0) {
+    if (holder != null) {
+      auto ast_class = ir_to_ast_map->at(holder)->as_Class();
+      state_info_ = ast_class->state_info();
+      in_state_ = ast_class->is_state();
+    }
     auto core_scope = core_module->scope();
     auto entry = core_scope->lookup(Symbols::bool_).entry;
     if (!entry.is_class()) FATAL("MISSING BOOL TYPE");
@@ -117,6 +124,12 @@ class MethodResolver : public ast::Visitor {
   resolution::MethodView method_;
   resolution::ClassView holder_;
   UnorderedMap<resolution::NodeView, ast::Node*>* ir_to_ast_map_;
+  UnorderedMap<ast::Class*, resolution::ClassView>* state_classes_;
+  /// Set, if the [holder_] is a statemachine or one of its states.
+  ast::StateInfo* state_info_ = null;
+  /// Whether the [holder_] is a state. This includes the class with the
+  /// implementations of the machine.
+  bool in_state_ = false;
   Module* entry_module_;
   Module* core_module_;
   Lsp* lsp_;
@@ -238,6 +251,30 @@ class MethodResolver : public ast::Visitor {
 
   resolution::ExpressionView _this_ref(Source::Range range,
                             bool ignore_resolution_mode = false);
+
+  // Statemachines. See `statemachine.cc`.
+
+  /// Whether the current code runs as part of an event, and thus owns the machine.
+  bool _is_in_event();
+  /// The statemachine. Same as [_this_ref], if the method isn't in a state.
+  resolution::ExpressionView _machine_ref(Source::Range range);
+  /// The active object for the given class of a state. The class must be the one of the
+  /// current state or of one of its outer states.
+  resolution::ExpressionView _state_ref(resolution::ClassView klass, Source::Range range);
+  /// The target for calling the given instance method (or field) without a receiver.
+  resolution::DotView _member_dot(resolution::MethodView member, Source::Range range);
+  /// Creates the target for a call with an explicit receiver.
+  resolution::DotView _receiver_dot(resolution::ExpressionView receiver, Symbol selector);
+  resolution::ExpressionView _call_member(resolution::MethodView member, ResolutionCallBuilder& call_builder, Source::Range range);
+  resolution::ExpressionView _call_super_in_state(ast::Node* ast_target, ResolutionCallBuilder& call_builder);
+  /// Creates the object for the given state, and, if necessary, for its outer and inner states.
+  /// Returns null after reporting an error.
+  resolution::ExpressionView _create_state(ast::StateInfo* target,
+                                ResolutionCallBuilder& call_builder,
+                                ast::Node* error_node,
+                                Source::Range range,
+                                ast::Become* node = null);
+
   bool is_literal_this(ast::Node* node) {
     return node->is_Identifier() && node->as_Identifier()->data() == Symbols::this_;
   }
@@ -343,6 +380,7 @@ class MethodResolver : public ast::Visitor {
   void visit_IndexSlice(ast::IndexSlice* node);
   void visit_labeled_break_continue(ast::BreakContinue* node);
   void visit_Return(ast::Return* node);
+  void visit_Become(ast::Become* node);
   void visit_Identifier(ast::Identifier* node);
   void visit_LspSelection(ast::LspSelection* node);
   void visit_LiteralNull(ast::LiteralNull* node);
@@ -405,7 +443,8 @@ class MethodResolver : public ast::Visitor {
                                 CreateTemp& create_temp,
                                 StoreOldValue& store_old);
   resolution::ExpressionView _assign_instance_member(const Assignment& node,
-                                          Symbol selector,
+                                          resolution::MethodView setter,
+                                          resolution::MethodView getter,
                                           StoreOldValue& store_old);
   /// Returns whether the operation succeeded.
   ///

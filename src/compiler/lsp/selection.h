@@ -60,6 +60,10 @@ const char* target_name(resolution::NodeView target);
 /// Returns the name range of the given target node.
 Source::Range target_range(resolution::NodeView target);
 
+/// Returns the field for a named parameter of a state of a statemachine.
+/// Returns null if the method isn't the constructor of a state.
+resolution::FieldView state_parameter_field(resolution::MethodView method, Symbol name);
+
 /// Returns whether the given target node is defined in the SDK.
 bool is_sdk_target(resolution::NodeView target, SourceManager* source_manager);
 
