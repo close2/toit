@@ -232,6 +232,7 @@ enum Precedence {
   I(enter)                                                               \
   I(leave)                                                               \
   I(run)                                                                 \
+  I(after)                                                               \
   I(await)                                                               \
   I(__StateMachine__)                                                    \
   I(__State__)                                                           \
@@ -258,6 +259,14 @@ enum Precedence {
   IN(event_in__, "__event-in_")                                          \
   IN(enter_hook__, "__enter-hook_")                                      \
   IN(leave_hook__, "__leave-hook_")                                      \
+  IN(after__, "__after_")                                                \
+  IN(after_us__, "__after-us_")                                          \
+  IN(timer_deadline__, "__timer-deadline_")                              \
+  IN(timer_index__, "__timer-index_")                                    \
+  IN(enter_timer__, "__enter-timer_")                                    \
+  IN(leave_timer__, "__leave-timer_")                                    \
+  IN(enter_hook_with_timer__, "__enter-hook-with-timer_")                \
+  IN(leave_hook_with_timer__, "__leave-hook-with-timer_")                \
   IN(no_inner_state__, "__no-inner-state_")                              \
   I(extends)                                                             \
   I(implements)                                                          \

@@ -1,0 +1,109 @@
+tests/negative/statemachine-after-test.toit:10:5: error: 'after' needs a time, as in 'after --ms=500:'
+    after: become no-time
+    ^~~~~
+tests/negative/statemachine-after-test.toit:13:11: error: The time of 'after' must be '--h', '--m', '--s', '--ms' or '--us' with a value, as in 'after --ms=500:'
+    after ms: become no-time
+          ^~
+tests/negative/statemachine-after-test.toit:16:11: error: The time of 'after' must be '--h', '--m', '--s', '--ms' or '--us' with a value, as in 'after --ms=500:'
+    after --seconds=5: become no-time
+          ^~~~~~~~~
+tests/negative/statemachine-after-test.toit:19:11: error: The time of 'after' must be '--h', '--m', '--s', '--ms' or '--us' with a value, as in 'after --ms=500:'
+    after --ms: become no-time
+          ^~~~
+tests/negative/statemachine-after-test.toit:22:11: error: The time of 'after' must be '--h', '--m', '--s', '--ms' or '--us' with a value, as in 'after --ms=500:'
+    after --ms/int=5: become no-time
+          ^~~~
+tests/negative/statemachine-after-test.toit:25:18: error: 'after' already has '--ms'
+    after --ms=5 --ms=6: become no-time
+                 ^~~~
+tests/negative/statemachine-after-test.toit:28:11: error: The time of 'after' must be '--h', '--m', '--s', '--ms' or '--us' with a value, as in 'after --ms=500:'
+    after [--ms]: become no-time
+          ^~~~~~
+tests/negative/statemachine-after-test.toit:31:5: error: 'after' can't have parameters
+    after= value: become no-time
+    ^~~~~~
+tests/negative/statemachine-after-test.toit:37:21: error: 'after' can't return a value
+    after --ms=5 -> int: return 5
+                    ^~~
+tests/negative/statemachine-after-test.toit:41:5: error: The state already has 'after'
+    after --s=5: become no-time
+    ^~~~~
+tests/negative/statemachine-after-test.toit:40:5: note: Other declaration
+    after --ms=5: become no-time
+    ^~~~~
+tests/negative/statemachine-after-test.toit:44:5: error: Can't use 'after' as name for a field of a state
+    after := 5
+    ^~~~~
+tests/negative/statemachine-after-test.toit:12:9: warning: State 'positional' is never entered
+  state positional:
+        ^~~~~~~~~~
+tests/negative/statemachine-after-test.toit:15:9: warning: State 'unknown-unit' is never entered
+  state unknown-unit:
+        ^~~~~~~~~~~~
+tests/negative/statemachine-after-test.toit:18:9: warning: State 'no-value' is never entered
+  state no-value:
+        ^~~~~~~~
+tests/negative/statemachine-after-test.toit:21:9: warning: State 'typed' is never entered
+  state typed:
+        ^~~~~
+tests/negative/statemachine-after-test.toit:24:9: warning: State 'twice-the-unit' is never entered
+  state twice-the-unit:
+        ^~~~~~~~~~~~~~
+tests/negative/statemachine-after-test.toit:27:9: warning: State 'block' is never entered
+  state block:
+        ^~~~~
+tests/negative/statemachine-after-test.toit:30:9: warning: State 'setter' is never entered
+  state setter:
+        ^~~~~~
+tests/negative/statemachine-after-test.toit:33:9: warning: State 'abstract-after' is never entered
+  state abstract-after:
+        ^~~~~~~~~~~~~~
+tests/negative/statemachine-after-test.toit:36:9: warning: State 'returns' is never entered
+  state returns:
+        ^~~~~~~
+tests/negative/statemachine-after-test.toit:39:9: warning: State 'two' is never entered
+  state two:
+        ^~~
+tests/negative/statemachine-after-test.toit:43:9: warning: State 'field-called-after' is never entered
+  state field-called-after:
+        ^~~~~~~~~~~~~~~~~~
+tests/negative/statemachine-after-test.toit:46:9: warning: State 'become-in-time' is never entered
+  state become-in-time:
+        ^~~~~~~~~~~~~~
+tests/negative/statemachine-after-test.toit:49:9: warning: State 'waits-in-time' is never entered
+  state waits-in-time:
+        ^~~~~~~~~~~~~
+tests/negative/statemachine-after-test.toit:52:9: warning: State 'unresolved' is never entered
+  state unresolved:
+        ^~~~~~~~~~
+tests/negative/statemachine-after-test.toit:55:9: warning: State 'wrong-type' is never entered
+  state wrong-type:
+        ^~~~~~~~~~
+tests/negative/statemachine-after-test.toit:58:9: warning: State 'calls-after' is never entered
+  state calls-after:
+        ^~~~~~~~~~~
+tests/negative/statemachine-after-test.toit:62:3: error: Statemachines can't have a member called 'after', as it has a special meaning in states
+  after --ms=5: return
+  ^~~~~
+tests/negative/statemachine-after-test.toit:34:5: error: Missing body
+    after --ms=5
+    ^~~~~
+tests/negative/statemachine-after-test.toit:37:26: warning: Return type of function is 'none'. Can't return a value
+    after --ms=5 -> int: return 5
+                         ^~~~~~
+tests/negative/statemachine-after-test.toit:47:17: error: Can't use 'become' in the time of 'after'
+    after --ms=(become no-time): event
+                ^~~~~~
+tests/negative/statemachine-after-test.toit:50:17: error: Can't wait while the state changes. Use 'run' instead
+    after --ms=(await: field == 1): event
+                ^~~~~
+tests/negative/statemachine-after-test.toit:53:16: error: Unresolved identifier: 'unknown'
+    after --ms=unknown: event
+               ^~~~~~~
+tests/negative/statemachine-after-test.toit:59:12: error: Unresolved identifier: 'after'
+    event: after
+           ^~~~~
+tests/negative/statemachine-after-test.toit:56:5: error: Type mismatch. Expected 'int'. Got 'string'
+    after --ms="5": event
+    ^~~~~
+Compilation failed

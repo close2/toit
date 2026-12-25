@@ -2537,6 +2537,8 @@ bool MethodResolver::_is_in_event() {
     case StateMachineKind::STATE_LOCAL:
     case StateMachineKind::STATE_DISPATCHED:
     case StateMachineKind::HOOK:
+    case StateMachineKind::HOOK_AFTER:
+    case StateMachineKind::HOOK_AFTER_TIME:
       return true;
     case StateMachineKind::NONE:
     case StateMachineKind::HOOK_RUN:
@@ -2665,7 +2667,9 @@ resolution::ExpressionView MethodResolver::_call_member(resolution::MethodView m
       (name == Symbols::await || name == Symbols::try_await) &&
       member->holder()->is_runtime_class();
   if (is_await) {
-    bool is_hook = method_->statemachine_kind() == StateMachineKind::HOOK;
+    // The time of `after` is computed when the state is entered.
+    bool is_hook = method_->statemachine_kind() == StateMachineKind::HOOK ||
+        method_->statemachine_kind() == StateMachineKind::HOOK_AFTER_TIME;
     if (in_state_ && (is_hook || method_->is_constructor())) {
       report_error(range, "Can't wait while the state changes. Use 'run' instead");
       return resolution::make<resolution::ErrorInfo>(range, call_builder.arguments());
@@ -3781,6 +3785,9 @@ void MethodResolver::visit_Become(ast::Become* node) {
     return fail();
   } else if (method_->statemachine_kind() == StateMachineKind::HOOK && method_->name() == Symbols::leave__) {
     report_error(node, "Can't use 'become' in 'leave', as the state is already changing");
+    return fail();
+  } else if (method_->statemachine_kind() == StateMachineKind::HOOK_AFTER_TIME) {
+    report_error(node, "Can't use 'become' in the time of 'after'");
     return fail();
   } else if (return_type.is_class() && !return_type.is_nullable()) {
     report_error(node, "Can't use 'become' in a method that returns a value");
