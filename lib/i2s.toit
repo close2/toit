@@ -345,6 +345,9 @@ class Bus:
 
   is-master/bool
 
+  // The pins of the data lines if this is a receiver for PDM microphones.
+  pdm-rx-nums_/List? := null
+
   /**
   Constructs an I2S channel.
 
@@ -415,6 +418,82 @@ class Bus:
     state_ = ResourceState_ resource-group_ i2s_
 
     add-finalizer this:: close
+
+  /**
+  Constructs a receiver for microphones with a PDM output.
+
+  These microphones only have a clock and a data line. The bus generates the
+    clock on the pin $clk, and converts the bits of the microphones to samples.
+
+  Every pin of the list $rx is a data line, to which one or two microphones are
+    connected. The select pin of a microphone decides when it sends its bits, and
+    by that whether it is the left (select pin connected to GND) or the right one.
+    All microphones record at the same time.
+
+  The bus must be configured with $configure-pdm. It can only receive.
+
+  # ESP32
+  Only the ESP32 (one data line), the ESP32-S3 and the ESP32-P4 (up to four data
+    lines) support this, and only on their first I2S peripheral. If a program
+    uses other buses as well, it should construct this one first.
+  */
+  constructor.pdm --clk/int --rx/List:
+    if not 1 <= rx.size <= 4: throw "INVALID_ARGUMENT"
+    is-master = true
+    mclk-num_ = -1
+    sck-num_ = clk
+    ws-num_ = -1
+    tx-num_ = -1
+    rx-num_ = rx[0]
+    invert-mclk_ = false
+    invert-sck_ = false
+    invert-ws_ = false
+    pdm-rx-nums_ = List 4: it < rx.size ? rx[it] : -1
+    i2s_ = i2s-pdm-create_
+        resource-group_
+        clk
+        pdm-rx-nums_[0]
+        pdm-rx-nums_[1]
+        pdm-rx-nums_[2]
+        pdm-rx-nums_[3]
+    state_ = ResourceState_ resource-group_ i2s_
+
+    add-finalizer this:: close
+
+  /**
+  Configures a receiver that was constructed with $Bus.pdm.
+
+  The samples have 16 bits. If there are several data lines, then every frame
+    has the samples of the first line, then the ones of the second line, and so on.
+
+  The $slots must be one of $SLOTS-STEREO-BOTH (two microphones per data line, the
+    left one first), $SLOTS-MONO-LEFT, or $SLOTS-MONO-RIGHT.
+  On the ESP32 (but not its variants), every two samples are swapped if the slots
+    are $SLOTS-MONO-LEFT or $SLOTS-MONO-RIGHT.
+
+  The clock of the microphones is $clock-multiplier times the $sample-rate. It
+    must be 64 or 128. Most microphones have less noise with a higher clock, but
+    they only support some ranges, which are in their data sheets.
+
+  The receiver doesn't remove the constant part of the signal. For many microphones
+    that's some percent of the largest value.
+  */
+  configure-pdm -> none
+      --sample-rate/int
+      --clock-multiplier/int=128
+      --slots/int=SLOTS-STEREO-BOTH:
+    if not i2s_: throw "CLOSED"
+    if not pdm-rx-nums_: throw "INVALID_STATE"
+    i2s-pdm-configure_
+        i2s_
+        sample-rate
+        clock-multiplier
+        slots
+        sck-num_
+        pdm-rx-nums_[0]
+        pdm-rx-nums_[1]
+        pdm-rx-nums_[2]
+        pdm-rx-nums_[3]
 
   /**
   Configures the channel.
@@ -895,6 +974,12 @@ i2s-errors-underrun_ i2s -> int:
 
 i2s-received_ i2s result/ByteArray -> none:
   #primitive.i2s.received
+
+i2s-pdm-create_ resource-group clk-pin rx-pin0 rx-pin1 rx-pin2 rx-pin3:
+  #primitive.i2s.pdm-create
+
+i2s-pdm-configure_ i2s sample-rate clock-multiplier slots clk-pin rx-pin0 rx-pin1 rx-pin2 rx-pin3 -> none:
+  #primitive.i2s.pdm-configure
 
 i2s-errors-overrun_ i2s -> int:
   #primitive.i2s.errors-overrun
