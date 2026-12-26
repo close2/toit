@@ -20,11 +20,11 @@ Strength tests/type_propagation/deltablue-test.toit
  - argument 2: {String_}
   0[018] - load local 4
   1[018] - load local 4
-  2[048] - as class LargeInteger_(28 - 30) // {True}
+  2[048] - as class LargeInteger_(27 - 29) // {True}
   4[013] - store field, pop 0
   6[018] - load local 4
   7[017] - load local 3
-  8[048] - as class StringSlice_(17 - 19) // {True}
+  8[048] - as class StringSlice_(16 - 18) // {True}
  10[013] - store field, pop 1
  12[018] - load local 4
  13[091] - return S1 3
@@ -138,7 +138,7 @@ stronger tests/type_propagation/deltablue-test.toit
   4[009] - load field local 3 // [{Strength}] -> {Null_|SmallInteger_}
   6[009] - load field local 3 // [{Strength}] -> {Null_|SmallInteger_}
   8[063] - invoke lt // [{Null_|SmallInteger_}, {Null_|SmallInteger_}] -> {True|False}
-  9[048] - as class True(24 - 26) // {True}
+  9[048] - as class True(23 - 25) // {True}
  11[091] - return S1 2
 
 weaker tests/type_propagation/deltablue-test.toit
@@ -149,7 +149,7 @@ weaker tests/type_propagation/deltablue-test.toit
   4[009] - load field local 3 // [{Strength}] -> {Null_|SmallInteger_}
   6[009] - load field local 3 // [{Strength}] -> {Null_|SmallInteger_}
   8[064] - invoke gt // [{Null_|SmallInteger_}, {Null_|SmallInteger_}] -> {True|False}
-  9[048] - as class True(24 - 26) // {True}
+  9[048] - as class True(23 - 25) // {True}
  11[091] - return S1 2
 
 weakest tests/type_propagation/deltablue-test.toit
@@ -195,7 +195,7 @@ Constraint.add-constraint tests/type_propagation/deltablue-test.toit
 Constraint.satisfy tests/type_propagation/deltablue-test.toit
  - argument 0: {EqualityConstraint|ScaleConstraint|EditConstraint|StayConstraint}
  - argument 1: {LargeInteger_|SmallInteger_}
-  0[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  0[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   2[017] - load local 3
   3[017] - load local 3
   4[058] - invoke virtual choose-method // [{EqualityConstraint|ScaleConstraint|EditConstraint|StayConstraint}, {LargeInteger_|SmallInteger_}] -> {Null_}
@@ -295,7 +295,7 @@ UnaryConstraint.add-to-graph tests/type_propagation/deltablue-test.toit
 UnaryConstraint.choose-method tests/type_propagation/deltablue-test.toit
  - argument 0: {EditConstraint|StayConstraint}
  - argument 1: {LargeInteger_|SmallInteger_}
-  0[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  0[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   2[017] - load local 3
   3[009] - load field local 20 // [{EditConstraint|StayConstraint}] -> {Null_|Variable}
   5[007] - load field 3 // [{Null_|Variable}] -> {Null_|LargeInteger_|SmallInteger_}
@@ -311,14 +311,14 @@ UnaryConstraint.choose-method tests/type_propagation/deltablue-test.toit
  25[009] - load field local 21 // [{EditConstraint|StayConstraint}] -> {Null_|Variable}
  27[007] - load field 4 // [{Null_|Variable}] -> {Null_|Strength}
  29[053] - invoke static stronger tests/type_propagation/deltablue-test.toit // [{Null_|Strength}, {Null_|Strength}] -> {True|False}
- 32[048] - as class True(24 - 26) // {True}
+ 32[048] - as class True(23 - 25) // {True}
  34[013] - store field, pop 2
  36[092] - return null S0 2
 
 UnaryConstraint.mark-inputs tests/type_propagation/deltablue-test.toit
  - argument 0: {EditConstraint|StayConstraint}
  - argument 1: {LargeInteger_|SmallInteger_}
-  0[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  0[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   2[092] - return null S0 2
 
 UnaryConstraint.output tests/type_propagation/deltablue-test.toit
@@ -357,7 +357,7 @@ UnaryConstraint.mark-unsatisfied tests/type_propagation/deltablue-test.toit
 UnaryConstraint.inputs-known tests/type_propagation/deltablue-test.toit
  - argument 0: {EditConstraint|StayConstraint}
  - argument 1: {LargeInteger_|SmallInteger_}
-  0[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  0[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   2[020] - load literal true
   4[091] - return S1 2
 
@@ -438,7 +438,7 @@ BinaryConstraint tests/type_propagation/deltablue-test.toit
 BinaryConstraint.choose-method tests/type_propagation/deltablue-test.toit
  - argument 0: {EqualityConstraint|ScaleConstraint}
  - argument 1: {LargeInteger_|SmallInteger_}
-  0[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  0[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   2[009] - load field local 19 // [{EqualityConstraint|ScaleConstraint}] -> {Null_|Variable}
   4[007] - load field 3 // [{Null_|Variable}] -> {Null_|LargeInteger_|SmallInteger_}
   6[017] - load local 3
@@ -458,7 +458,7 @@ BinaryConstraint.choose-method tests/type_propagation/deltablue-test.toit
  31[083] - branch if false T37
  34[041] - pop 1
  35[026] - load smi 2
- 37[048] - as class LargeInteger_(28 - 30) // {True}
+ 37[048] - as class LargeInteger_(27 - 29) // {True}
  39[013] - store field, pop 3
  41[081] - branch T143
  44[009] - load field local 35 // [{EqualityConstraint|ScaleConstraint}] -> {Null_|Variable}
@@ -480,7 +480,7 @@ BinaryConstraint.choose-method tests/type_propagation/deltablue-test.toit
  73[083] - branch if false T78
  76[041] - pop 1
  77[023] - load smi 0
- 78[048] - as class LargeInteger_(28 - 30) // {True}
+ 78[048] - as class LargeInteger_(27 - 29) // {True}
  80[013] - store field, pop 3
  82[081] - branch T143
  85[009] - load field local 19 // [{EqualityConstraint|ScaleConstraint}] -> {Null_|Variable}
@@ -498,7 +498,7 @@ BinaryConstraint.choose-method tests/type_propagation/deltablue-test.toit
 110[083] - branch if false T115
 113[041] - pop 1
 114[023] - load smi 0
-115[048] - as class LargeInteger_(28 - 30) // {True}
+115[048] - as class LargeInteger_(27 - 29) // {True}
 117[013] - store field, pop 3
 119[081] - branch T143
 122[017] - load local 3
@@ -510,7 +510,7 @@ BinaryConstraint.choose-method tests/type_propagation/deltablue-test.toit
 133[083] - branch if false T139
 136[041] - pop 1
 137[026] - load smi 2
-139[048] - as class LargeInteger_(28 - 30) // {True}
+139[048] - as class LargeInteger_(27 - 29) // {True}
 141[013] - store field, pop 3
 143[092] - return null S0 2
 
@@ -536,13 +536,13 @@ BinaryConstraint.is-satisfied tests/type_propagation/deltablue-test.toit
   7[020] - load literal true
   9[081] - branch T14
  12[020] - load literal false
- 14[048] - as class True(24 - 26) // {True}
+ 14[048] - as class True(23 - 25) // {True}
  16[091] - return S1 1
 
 BinaryConstraint.mark-inputs tests/type_propagation/deltablue-test.toit
  - argument 0: {EqualityConstraint|ScaleConstraint}
  - argument 1: {LargeInteger_|SmallInteger_}
-  0[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  0[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   2[017] - load local 3
   3[053] - invoke static BinaryConstraint.input tests/type_propagation/deltablue-test.toit // [{EqualityConstraint|ScaleConstraint}] -> {Variable}
   6[017] - load local 3
@@ -604,7 +604,7 @@ BinaryConstraint.mark-unsatisfied tests/type_propagation/deltablue-test.toit
 BinaryConstraint.inputs-known tests/type_propagation/deltablue-test.toit
  - argument 0: {EqualityConstraint|ScaleConstraint}
  - argument 1: {LargeInteger_|SmallInteger_}
-  0[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  0[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   2[017] - load local 3
   3[053] - invoke static BinaryConstraint.input tests/type_propagation/deltablue-test.toit // [{EqualityConstraint|ScaleConstraint}] -> {Variable}
   6[009] - load field local 48 // [{Variable}] -> {Null_|LargeInteger_|SmallInteger_}
@@ -616,7 +616,7 @@ BinaryConstraint.inputs-known tests/type_propagation/deltablue-test.toit
  16[014] - load local 0
  17[082] - branch if true T22
  20[010] - pop, load field local 32 // [{Variable}] -> {Null_|EqualityConstraint|ScaleConstraint|EditConstraint|StayConstraint}
- 22[048] - as class True(24 - 26) // {True|False}
+ 22[048] - as class True(23 - 25) // {True|False}
  24[091] - return S2 2
 
 BinaryConstraint.remove-from-graph tests/type_propagation/deltablue-test.toit
@@ -685,7 +685,7 @@ ScaleConstraint.remove-from-graph tests/type_propagation/deltablue-test.toit
 ScaleConstraint.mark-inputs tests/type_propagation/deltablue-test.toit
  - argument 0: {ScaleConstraint}
  - argument 1: {LargeInteger_|SmallInteger_}
-  0[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  0[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   2[017] - load local 3
   3[017] - load local 3
   4[053] - invoke static BinaryConstraint.mark-inputs tests/type_propagation/deltablue-test.toit // [{ScaleConstraint}, {LargeInteger_|SmallInteger_}] -> {Null_}
@@ -711,7 +711,7 @@ ScaleConstraint.execute tests/type_propagation/deltablue-test.toit
  19[009] - load field local 84 // [{ScaleConstraint}] -> {Null_|Variable}
  21[007] - load field 1 // [{Null_|Variable}] -> {Null_|LargeInteger_|SmallInteger_}
  23[073] - invoke add // [{LargeInteger_|SmallInteger_}, {Null_|LargeInteger_|SmallInteger_}] -> {LargeInteger_|SmallInteger_}
- 24[048] - as class LargeInteger_(28 - 30) // {True}
+ 24[048] - as class LargeInteger_(27 - 29) // {True}
  26[013] - store field, pop 1
  28[081] - branch T51
  31[009] - load field local 18 // [{ScaleConstraint}] -> {Null_|Variable}
@@ -723,7 +723,7 @@ ScaleConstraint.execute tests/type_propagation/deltablue-test.toit
  42[009] - load field local 68 // [{ScaleConstraint}] -> {Null_|Variable}
  44[007] - load field 1 // [{Null_|Variable}] -> {Null_|LargeInteger_|SmallInteger_}
  46[076] - invoke div // [{LargeInteger_|SmallInteger_}, {Null_|LargeInteger_|SmallInteger_}] -> {LargeInteger_|SmallInteger_}
- 47[048] - as class LargeInteger_(28 - 30) // {True}
+ 47[048] - as class LargeInteger_(27 - 29) // {True}
  49[013] - store field, pop 1
  51[092] - return null S0 1
 
@@ -788,11 +788,11 @@ Variable tests/type_propagation/deltablue-test.toit
  - argument 2: {LargeInteger_|SmallInteger_}
   0[018] - load local 4
   1[018] - load local 4
-  2[048] - as class StringSlice_(17 - 19) // {True}
+  2[048] - as class StringSlice_(16 - 18) // {True}
   4[013] - store field, pop 0
   6[018] - load local 4
   7[017] - load local 3
-  8[048] - as class LargeInteger_(28 - 30) // {True}
+  8[048] - as class LargeInteger_(27 - 29) // {True}
  10[013] - store field, pop 1
  12[018] - load local 4
  13[023] - load smi 0
@@ -822,7 +822,7 @@ Variable.value tests/type_propagation/deltablue-test.toit
 Variable.value= tests/type_propagation/deltablue-test.toit
  - argument 0: {Variable}
  - argument 1: {LargeInteger_|SmallInteger_}
-  0[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  0[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   2[017] - load local 3
   3[017] - load local 3
   4[011] - store field 1
@@ -972,7 +972,7 @@ Planner.new-mark tests/type_propagation/deltablue-test.toit
   3[025] - load smi 1
   4[073] - invoke add // [{Null_|LargeInteger_|SmallInteger_}, {SmallInteger_}] -> {LargeInteger_|SmallInteger_}
   5[011] - store field 0
-  7[048] - as class LargeInteger_(28 - 30) // {True}
+  7[048] - as class LargeInteger_(27 - 29) // {True}
   9[091] - return S1 1
 
 Planner.make-plan tests/type_propagation/deltablue-test.toit
@@ -1058,7 +1058,7 @@ Planner.add-propagate tests/type_propagation/deltablue-test.toit
  - argument 1: {EqualityConstraint|ScaleConstraint|EditConstraint|StayConstraint}
  - argument 2: {LargeInteger_|SmallInteger_}
   0[052] - load local, as class, pop 3 - EqualityConstraint(51 - 55) // {True}
-  2[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  2[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   4[017] - load local 3
   5[053] - invoke static create-array_ <sdk>/core/collections.toit // [{EqualityConstraint|ScaleConstraint|EditConstraint|StayConstraint}] -> {LargeArray_|SmallArray_}
   8[053] - invoke static create-list-literal-from-array_ <sdk>/core/collections.toit // [{LargeArray_|SmallArray_}] -> {List_}
@@ -1240,7 +1240,7 @@ Plan.execute tests/type_propagation/deltablue-test.toit
 
 chain-test tests/type_propagation/deltablue-test.toit
  - argument 0: {SmallInteger_}
-  0[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  0[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   2[042] - allocate instance Planner
   4[053] - invoke static Planner tests/type_propagation/deltablue-test.toit // [{Planner}] -> {Planner}
   7[035] - store global var G7
@@ -1257,7 +1257,7 @@ chain-test tests/type_propagation/deltablue-test.toit
  23[020] - load literal v
  25[016] - load local 2
  26[058] - invoke virtual stringify // [{LargeInteger_|SmallInteger_}] -> {String_}
- 30[048] - as class StringSlice_(17 - 19) // {True}
+ 30[048] - as class StringSlice_(16 - 18) // {True}
  32[073] - invoke add // [{String_}, {String_}] -> {String_}
  33[023] - load smi 0
  34[053] - invoke static Variable tests/type_propagation/deltablue-test.toit // [{Variable}, {String_}, {SmallInteger_}] -> {Variable}
@@ -1361,7 +1361,7 @@ chain-test tests/type_propagation/deltablue-test.toit
 
 projection-test tests/type_propagation/deltablue-test.toit
  - argument 0: {SmallInteger_}
-  0[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  0[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   2[042] - allocate instance Planner
   4[053] - invoke static Planner tests/type_propagation/deltablue-test.toit // [{Planner}] -> {Planner}
   7[035] - store global var G7
@@ -1391,7 +1391,7 @@ projection-test tests/type_propagation/deltablue-test.toit
  52[020] - load literal src
  54[016] - load local 2
  55[058] - invoke virtual stringify // [{LargeInteger_|SmallInteger_}] -> {String_}
- 59[048] - as class StringSlice_(17 - 19) // {True}
+ 59[048] - as class StringSlice_(16 - 18) // {True}
  61[073] - invoke add // [{String_}, {String_}] -> {String_}
  62[016] - load local 2
  63[053] - invoke static Variable tests/type_propagation/deltablue-test.toit // [{Variable}, {String_}, {LargeInteger_|SmallInteger_}] -> {Variable}
@@ -1400,7 +1400,7 @@ projection-test tests/type_propagation/deltablue-test.toit
  70[020] - load literal dst
  72[016] - load local 2
  73[058] - invoke virtual stringify // [{LargeInteger_|SmallInteger_}] -> {String_}
- 77[048] - as class StringSlice_(17 - 19) // {True}
+ 77[048] - as class StringSlice_(16 - 18) // {True}
  79[073] - invoke add // [{String_}, {String_}] -> {String_}
  80[016] - load local 2
  81[053] - invoke static Variable tests/type_propagation/deltablue-test.toit // [{Variable}, {String_}, {LargeInteger_|SmallInteger_}] -> {Variable}
@@ -1521,7 +1521,7 @@ change tests/type_propagation/deltablue-test.toit
  - argument 0: {Null_|Variable}
  - argument 1: {SmallInteger_}
   0[052] - load local, as class, pop 3 - Variable(50 - 51) // {True|False}
-  2[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
+  2[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
   4[042] - allocate instance EditConstraint
   6[032] - load global var lazy G2 // {Strength}
   8[019] - load local 5

@@ -93,14 +93,14 @@ run-clients:
   client.open-resource 1
   other.open-resource 1
   client.close
-  expect-equals 1 services.ServiceResourceProxyManager_.early-notifications_.size
+  expect-equals 1 early-notifications_.size
   other.close
-  expect services.ServiceResourceProxyManager_.early-notifications_.is-empty
+  expect early-notifications_.is-empty
 
 /** Closed proxies don't leave any notifications behind. */
 run-closed-proxies:
   client := (Client).open as Client
-  early := services.ServiceResourceProxyManager_.early-notifications_
+  early := early-notifications_
   20.repeat:
     proxy := Proxy client client.open-chatty-resource
     while proxy.notifications.is-empty: sleep --ms=1
