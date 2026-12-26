@@ -60,7 +60,18 @@ test-end-of-daylight-saving:
   midnight := Time.local 2024 10 27
   expect-equals (Duration --h=25) (midnight.to (midnight.local.plus --days=1).time)
 
+/**
+Whether the platform only supports the years from 1901 to 2038.
+
+Linux programs with 32 bits can have a time_t with 32 bits.
+*/
+has-narrow-time-t -> bool:
+  return system.BYTES-PER-WORD == 4
+      and system.platform != system.PLATFORM-WINDOWS
+      and (catch: (Time.epoch --s=1 << 33).utc) == "OUT_OF_RANGE"
+
 test-early-years:
+  if has-narrow-time-t: return
   [
     ["0001-01-01T00:00:00Z", -62135596800],
     ["1500-01-01T00:00:00Z", -14831769600],
@@ -77,6 +88,7 @@ test-early-years:
     expect-equals entry[1] time.s-since-epoch
 
 test-year-padding:
+  if has-narrow-time-t: return
   info := (Time.utc 987 6 5).utc
   expect-equals "0987-06-05T00:00:00Z" info.to-iso8601-string
   expect-equals "0987-06-05" info.to-iso-date-string
