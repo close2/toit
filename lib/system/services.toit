@@ -430,6 +430,8 @@ class ServiceProvider:
   _services_/List ::= []
   _manager_/ServiceManager_? := null
   _ids_/List? := null
+  // Whether new clients are refused.
+  _is-uninstalling_/bool := false
 
   _clients_/Set ::= {}  // Set<int>
   _clients-closed_/int := 0
@@ -486,16 +488,33 @@ class ServiceProvider:
       _clients-closed-signal_.wait:
         _clients-closed_ > 0 and _clients_.is-empty
     if not _manager_: return
+    // The methods that are called when a client is closed can uninstall this provider, too,
+    // or even install it again. So only use the state of this installation.
+    manager := _manager_
+    ids := _ids_
+    // Unregister the services first. Closing the clients can take a while, and nobody would
+    // close those that were opened in the meantime.
+    _is-uninstalling_ = true
+    is-unregistered := false
     // This often happens in a canceled task, or after a timeout. If the services stay
     // registered, then others still find them, and this process doesn't terminate.
     try:
-      ServiceClient.close-do_:
-        _clients_.to-list.do: _manager_.close it  // A copy: $_close_ removes from the set.
+      ServiceClient.close-do_: ids.do: _client_.unlisten it
+      is-unregistered = true
     finally:
-      // Closing the clients might have used up the time, for example because a modem
-      // has to be powered off.
-      ServiceClient.close-do_:
-        if _manager_: _uninstall_
+      // Unregistering might have used up the time.
+      try:
+        if identical ids _ids_:
+          ServiceClient.close-do_:
+            _clients_.to-list.do: manager.close it  // A copy: $_close_ removes from the set.
+      finally:
+        // The process can only terminate once all clients are closed.
+        ids.do: manager.providers_.remove it
+        // If not all services could be unregistered, then this method can be called again.
+        if is-unregistered and identical ids _ids_:
+          _ids_ = null
+          _manager_ = null
+          _is-uninstalling_ = false
 
   pid --client/int -> int?:
     if not _manager_: return null
@@ -587,14 +606,6 @@ class ServiceProvider:
       if service.selector.uuid == uuid: return service
     return null
 
-  _uninstall_ -> none:
-    if not _resources_.is-empty: throw "Leaked $_resources_"
-    // TODO(kasper): Handle the case where one of the calls
-    // to unlisten fails.
-    _ids_.do: _manager_.unlisten it
-    _ids_ = null
-    _manager_ = null
-
 abstract class ServiceResource implements rpc.RpcSerializable:
   _provider_/ServiceProvider? := ?
   _client_/int ::= ?
@@ -620,11 +631,12 @@ abstract class ServiceResource implements rpc.RpcSerializable:
     handle := _handle_
     if not handle: throw "ALREADY_CLOSED"
     if handle & 1 == 0: throw "Resource not notifiable"
-    // Closing this resource clears the provider, so grab hold of
-    // the provider before potentially closing the resource.
-    provider := _provider_
+    // Closing this resource clears the provider, and can take so long that the
+    // provider is uninstalled in the meantime. So get the manager first.
+    manager := _provider_._manager_
     if close: catch --trace: this.close
-    provider._manager_.notify _client_ handle notification
+    // Without a manager the provider is uninstalled, and the client is closed.
+    if manager: manager.notify _client_ handle notification
 
   close -> none:
     handle := _handle_
@@ -818,7 +830,7 @@ class ServiceManager_ implements SystemMessageHandler_:
 
   open pid/int id/int uuid/string major/int minor/int -> List:
     provider/ServiceProvider? ::= providers_.get id
-    if not provider: throw "Unknown service:$id"
+    if not provider or provider._is-uninstalling_: throw "Unknown service:$id"
     service := provider._validate_ uuid major minor
 
     clients/Set ::= clients-by-pid_.get pid --init=(: {})
@@ -826,6 +838,8 @@ class ServiceManager_ implements SystemMessageHandler_:
       // From this point forward, we need to be told if the client
       // process goes away so we can clean up.
       _client_.watch pid
+      // The provider might have been uninstalled while we waited.
+      if provider._is-uninstalling_ or not providers_.contains id: throw "Unknown service:$id"
 
     client ::= assign-id_ null clients_ pid
     clients.add client
