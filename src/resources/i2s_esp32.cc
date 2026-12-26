@@ -18,6 +18,9 @@
 #ifdef TOIT_ESP32
 
 #include <driver/i2s_std.h>
+#if SOC_I2S_SUPPORTS_PDM_RX
+#include <driver/i2s_pdm.h>
+#endif
 #include <esp_log.h>
 #include "freertos/FreeRTOS.h"
 #include <freertos/queue.h>
@@ -119,6 +122,10 @@ class I2sResource: public EventQueueResource {
   void set_state(State new_state) { state_ = new_state; }
   State state() const { return state_; }
 
+  // Whether the resource receives PDM data. Otherwise it's a normal I2S bus.
+  void set_is_pdm(bool value) { is_pdm_ = value; }
+  bool is_pdm() const { return is_pdm_; }
+
   bool receive_event(word* data) override;
 
   int errors_underrun() const {
@@ -194,6 +201,7 @@ class I2sResource: public EventQueueResource {
   mutable spinlock_t spinlock_;
   word pending_event_ = 0;
   State state_ = UNITIALIZED;
+  bool is_pdm_ = false;
   int64 errors_underrun_ = 0;
   int64 errors_overrun_ = 0;
   int64 received_bytes_ = 0;
@@ -271,32 +279,21 @@ IRAM_ATTR static bool channel_underrun_error_handler(i2s_chan_handle_t handle,
   return channel_send(resource);
 }
 
-PRIMITIVE(create) {
-  ARGS(I2sResourceGroup, group,
-       int, tx_pin,
-       int, rx_pin,
-       int, mclk_pin,
-       int, sck_pin,
-       int, ws_pin,
-       bool, is_master);
+// Allocates the channels of a bus, and the resource that owns them.
+//
+// On success the resource takes over the pins of the 'reserver'.
+static Object* create_resource(Process* process,
+                               I2sResourceGroup* group,
+                               const i2s_chan_config_t& channel_config,
+                               bool has_tx,
+                               bool has_rx,
+                               bool is_pdm,
+                               GpioPinReserver& reserver) {
   esp_err_t err;
   bool handed_to_resource = false;
 
   ByteArray* proxy = process->object_heap()->allocate_proxy();
   if (proxy == null) FAIL(ALLOCATION_FAILED);
-
-  // Decode the pins and reserve all of them from the
-  // shared pool. The actual GPIO matrix assignment happens in `configure`; here
-  // we just claim the pins for the lifetime of the channel. The reserver
-  // releases everything again if we leave without calling `keep()`.
-  GpioPinReserver reserver;
-  bool reserve_ok = true;
-  int tx_num = reserver.decode_and_take(tx_pin, &reserve_ok);
-  int rx_num = reserver.decode_and_take(rx_pin, &reserve_ok);
-  reserver.decode_and_take(mclk_pin, &reserve_ok);
-  reserver.decode_and_take(sck_pin, &reserve_ok);
-  reserver.decode_and_take(ws_pin, &reserve_ok);
-  if (!reserve_ok) FAIL(ALREADY_IN_USE);
 
   // We need to allocate the resource in internal memory. Otherwise it's not ISR safe.
   const int caps_flags = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
@@ -310,18 +307,12 @@ PRIMITIVE(create) {
   if (queue == null) FAIL(MALLOC_FAILED);
   Defer free_queue { [&] { if (!handed_to_resource) vQueueDelete(queue); } };
 
-  i2s_role_t role = is_master ? I2S_ROLE_MASTER : I2S_ROLE_SLAVE;
-
-  i2s_chan_config_t channel_config = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, role);
-  // The DMA descriptors form a ring. Clear a transmitted buffer before the
-  // callback wakes a writer, so underruns emit silence without racing refill.
-  channel_config.auto_clear_before_cb = true;
   i2s_chan_handle_t tx_handle = null;
   i2s_chan_handle_t rx_handle = null;
-  if (tx_num != -1 && rx_num != -1) {
+  if (has_tx && has_rx) {
     // Duplex mode.
     err = i2s_new_channel(&channel_config, &tx_handle, &rx_handle);
-  } else if (tx_num != -1) {
+  } else if (has_tx) {
     // Simplex transmit.
     err = i2s_new_channel(&channel_config, &tx_handle, null);
   } else {
@@ -344,6 +335,7 @@ PRIMITIVE(create) {
   I2sResource* resource = new (resource_memory) I2sResource(group, tx_handle, rx_handle, queue);
   // From now on, it's the resource that is responsible for releasing resources.
   handed_to_resource = true;
+  resource->set_is_pdm(is_pdm);
   // The reservation now belongs to the resource and is released on close.
   resource->owned_pins().adopt(reserver);
   reserver.keep();
@@ -380,6 +372,38 @@ PRIMITIVE(create) {
   return proxy;
 }
 
+PRIMITIVE(create) {
+  ARGS(I2sResourceGroup, group,
+       int, tx_pin,
+       int, rx_pin,
+       int, mclk_pin,
+       int, sck_pin,
+       int, ws_pin,
+       bool, is_master);
+
+  // Decode the pins and reserve all of them from the
+  // shared pool. The actual GPIO matrix assignment happens in `configure`; here
+  // we just claim the pins for the lifetime of the channel. The reserver
+  // releases everything again if we leave without calling `keep()`.
+  GpioPinReserver reserver;
+  bool reserve_ok = true;
+  int tx_num = reserver.decode_and_take(tx_pin, &reserve_ok);
+  int rx_num = reserver.decode_and_take(rx_pin, &reserve_ok);
+  reserver.decode_and_take(mclk_pin, &reserve_ok);
+  reserver.decode_and_take(sck_pin, &reserve_ok);
+  reserver.decode_and_take(ws_pin, &reserve_ok);
+  if (!reserve_ok) FAIL(ALREADY_IN_USE);
+
+  i2s_role_t role = is_master ? I2S_ROLE_MASTER : I2S_ROLE_SLAVE;
+
+  i2s_chan_config_t channel_config = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, role);
+  // The DMA descriptors form a ring. Clear a transmitted buffer before the
+  // callback wakes a writer, so underruns emit silence without racing refill.
+  channel_config.auto_clear_before_cb = true;
+
+  return create_resource(process, group, channel_config, tx_num != -1, rx_num != -1, false, reserver);
+}
+
 PRIMITIVE(configure) {
   ARGS(I2sResource, resource,
        uint32, sample_rate,
@@ -397,7 +421,7 @@ PRIMITIVE(configure) {
   esp_err_t err;
 
   auto state = resource->state();
-  if (state == I2sResource::STARTED) FAIL(INVALID_STATE);
+  if (state == I2sResource::STARTED || resource->is_pdm()) FAIL(INVALID_STATE);
 
   if (bits_per_sample != 8 && bits_per_sample != 16 && bits_per_sample != 24 && bits_per_sample != 32) FAIL(INVALID_ARGUMENT);
 
@@ -515,6 +539,119 @@ PRIMITIVE(configure) {
   resource->set_state(I2sResource::STOPPED);
 
   return process->null_object();
+}
+
+// The receiver for PDM microphones.
+//
+// Every data line has up to two microphones: one sends its bits while the clock
+// is high, and the other one while it is low.
+static const int MAX_PDM_LINES = 4;
+
+PRIMITIVE(pdm_create) {
+#if !SOC_I2S_SUPPORTS_PDM_RX
+  FAIL(UNSUPPORTED);
+#else
+  ARGS(I2sResourceGroup, group,
+       int, clk_pin,
+       int, rx_pin0,
+       int, rx_pin1,
+       int, rx_pin2,
+       int, rx_pin3);
+  const int rx_pins[MAX_PDM_LINES] = { rx_pin0, rx_pin1, rx_pin2, rx_pin3 };
+
+  int lines = 0;
+  while (lines < MAX_PDM_LINES && rx_pins[lines] != -1) lines++;
+  // The used lines must be the first ones.
+  for (int i = lines; i < MAX_PDM_LINES; i++) {
+    if (rx_pins[i] != -1) FAIL(INVALID_ARGUMENT);
+  }
+  if (lines == 0 || clk_pin == -1) FAIL(INVALID_ARGUMENT);
+  if (lines > SOC_I2S_PDM_MAX_RX_LINES) FAIL(UNSUPPORTED);
+
+  GpioPinReserver reserver;
+  bool reserve_ok = true;
+  reserver.decode_and_take(clk_pin, &reserve_ok);
+  for (int i = 0; i < lines; i++) reserver.decode_and_take(rx_pins[i], &reserve_ok);
+  if (!reserve_ok) FAIL(ALREADY_IN_USE);
+
+  // Only the first controller can convert PDM to samples.
+  i2s_chan_config_t channel_config = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  // ESP-IDF computes the size of the buffers for one line. Without more frames
+  // they would be full earlier if there are more lines.
+  channel_config.dma_frame_num *= lines;
+
+  return create_resource(process, group, channel_config, false, true, true, reserver);
+#endif
+}
+
+PRIMITIVE(pdm_configure) {
+#if !SOC_I2S_SUPPORTS_PDM_RX
+  FAIL(UNSUPPORTED);
+#else
+  ARGS(I2sResource, resource,
+       int, sample_rate,
+       int, clock_multiplier,
+       int, slots,
+       int, clk_pin,
+       int, rx_pin0,
+       int, rx_pin1,
+       int, rx_pin2,
+       int, rx_pin3);
+  const int rx_pins[MAX_PDM_LINES] = { rx_pin0, rx_pin1, rx_pin2, rx_pin3 };
+  if (!resource->is_pdm() || resource->state() == I2sResource::STARTED) FAIL(INVALID_STATE);
+  // Outside of this range the computations of ESP-IDF could overflow.
+  if (sample_rate < 1000 || sample_rate > 200000) FAIL(OUT_OF_RANGE);
+  if (clock_multiplier != 64 && clock_multiplier != 128) FAIL(INVALID_ARGUMENT);
+  // The same numbers as for 'configure'.
+  if (slots != 0 && slots != 4 && slots != 5) FAIL(INVALID_ARGUMENT);
+  bool is_stereo = slots == 0;
+
+  // A variable, as the macro below uses its argument without parentheses.
+  i2s_slot_mode_t slot_mode = is_stereo ? I2S_SLOT_MODE_STEREO : I2S_SLOT_MODE_MONO;
+  i2s_pdm_rx_config_t config = {
+    .clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(static_cast<uint32>(sample_rate)),
+    .slot_cfg = I2S_PDM_RX_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
+                                               slot_mode),
+    .gpio_cfg = {},
+  };
+  config.clk_cfg.dn_sample_mode = clock_multiplier == 128 ? I2S_PDM_DSR_16S : I2S_PDM_DSR_8S;
+  config.gpio_cfg.clk = static_cast<gpio_num_t>(clk_pin);
+
+  int line_mask = is_stereo ? I2S_PDM_SLOT_BOTH : slots == 4 ? I2S_PDM_SLOT_LEFT : I2S_PDM_SLOT_RIGHT;
+  int mask = 0;
+#if SOC_I2S_PDM_MAX_RX_LINES > 1
+  for (int i = 0; i < SOC_I2S_PDM_MAX_RX_LINES; i++) {
+    bool is_used = i < MAX_PDM_LINES && rx_pins[i] != -1;
+    config.gpio_cfg.dins[i] = is_used ? static_cast<gpio_num_t>(rx_pins[i]) : I2S_GPIO_UNUSED;
+    if (is_used) mask |= line_mask << (2 * i);
+  }
+#else
+  config.gpio_cfg.din = static_cast<gpio_num_t>(rx_pins[0]);
+  mask = line_mask;
+#endif
+  config.slot_cfg.slot_mask = static_cast<i2s_pdm_slot_mask_t>(mask);
+#if SOC_I2S_HW_VERSION_2
+  // These chips store the right sample first. With an inverted clock it's the
+  // left one, like on the ESP32.
+  config.gpio_cfg.invert_flags.clk_inv = is_stereo;
+#endif
+
+  esp_err_t err;
+  auto handle = resource->rx_handle();
+  if (resource->state() == I2sResource::UNITIALIZED) {
+    err = i2s_channel_init_pdm_rx_mode(handle, &config);
+    if (err != ESP_OK) return Primitive::os_error(err, process);
+  } else {
+    err = i2s_channel_reconfig_pdm_rx_slot(handle, &config.slot_cfg);
+    if (err != ESP_OK) return Primitive::os_error(err, process);
+    err = i2s_channel_reconfig_pdm_rx_clock(handle, &config.clk_cfg);
+    if (err != ESP_OK) return Primitive::os_error(err, process);
+    err = i2s_channel_reconfig_pdm_rx_gpio(handle, &config.gpio_cfg);
+    if (err != ESP_OK) return Primitive::os_error(err, process);
+  }
+  resource->set_state(I2sResource::STOPPED);
+  return process->null_object();
+#endif
 }
 
 PRIMITIVE(configure_buffered) {
