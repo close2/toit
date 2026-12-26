@@ -38,7 +38,7 @@ test-amplify:
     values := [0, 1, -1, 100, -100, limit / 2, -limit / 2, limit - 1, -limit]
     40.repeat: values.add (random limit) - limit / 2
     source := ByteArray values.size * size
-    values.size.repeat: LE.put-int source size (it * size) values[it]
+    values.size.repeat: LE.put-uint source size (it * size) values[it]
     [0, 1, 7, 15, 31].do: | bits/int |
       destination := ByteArray source.size
       expect-equals values.size (pcm-amplify_ source destination format bits)
