@@ -40,9 +40,11 @@ class Provider extends services.ServiceProvider implements services.ServiceHandl
     resource := Resource this client
     handle := resource.serialize-for-rpc
     if index == 1:
-      // Sends notifications until the client closes the resource.
+      // Sends notifications until the client closes the resource. Not without a limit,
+      // since a client that handles them more slowly than they arrive would never get
+      // to closing it.
       task --background::
-        while not resource.is-closed:
+        for i := 0; i < 500 and not resource.is-closed; i++:
           resource.notify_ 499
           sleep (Duration --us=50)
       return handle
