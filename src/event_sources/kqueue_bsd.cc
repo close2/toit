@@ -36,6 +36,12 @@
 
 namespace toit {
 
+static bool is_writable_fd(int fd) {
+  if (fd <= 0) return false;
+  int flags = fcntl(fd, F_GETFL, 0);
+  return flags == -1 || (flags & O_ACCMODE) != O_RDONLY;
+}
+
 KQueueEventSource* KQueueEventSource::instance_ = null;
 
 KQueueEventSource::KQueueEventSource()
@@ -78,7 +84,7 @@ void KQueueEventSource::on_register_resource(Locker& locker, Resource* r) {
   int ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
   if (ret != 0) FATAL("failed adding event/read: %d for id %d (errno %d)", ret, id, errno);
 
-  if (id > 0) {
+  if (is_writable_fd(id)) {
     EV_SET(&event, id, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, null);
     ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
     if (ret != 0) FATAL("failed adding event/write: %d for id %d (errno %d)", ret, id, errno);
@@ -92,10 +98,10 @@ void KQueueEventSource::on_unregister_resource(Locker& locker, Resource* r) {
   int ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
   if (ret != 0) FATAL("failed removing event/read: %d for id %d (errno %d)", ret, id, errno);
 
-  if (id > 0) {
+  if (is_writable_fd(id)) {
     EV_SET(&event, id, EVFILT_WRITE, EV_DELETE, 0, 0, null);
     ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
-    if (ret != 0) FATAL("failed removing event/write: %d for id %d (errno %d)", ret, id, errno);
+    if (ret != 0 && errno != ENOENT) FATAL("failed removing event/write: %d for id %d (errno %d)", ret, id, errno);
   }
   // Closing a serial port can block until its output has been sent.
   Unlocker unlock(locker);
