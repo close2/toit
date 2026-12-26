@@ -19,6 +19,7 @@
 
 #include <driver/gpio.h>
 #include <driver/touch_sensor.h>
+#include <soc/rtc_cntl_struct.h>
 
 #include "touch_esp32.h"
 
@@ -246,7 +247,13 @@ void touch_on_deep_sleep_start() {
   if (count != 1) {
     // The hardware only has one sleep channel. Without it, the ESP-IDF leaves
     // the scan of all pads running.
+    // The RTC registers survive a deep sleep, so the channel of an earlier one
+    // could still be selected. Then no other pad could wake up the chip.
+    touch_pad_sleep_channel_enable(last, false);
     touch_pad_fsm_start();
+    // A pad that became active earlier would wake up the chip immediately.
+    vTaskDelay(pdMS_TO_TICKS(100));
+    touch_pad_intr_clear(static_cast<touch_pad_intr_mask_t>(TOUCH_PAD_INTR_MASK_ALL));
     return;
   }
 
@@ -391,6 +398,8 @@ PRIMITIVE(use) {
     touch_pad_fsm_stop();
     err = touch_pad_config(pad);
     if (err == ESP_OK) err = touch_pad_set_thresh(pad, threshold);
+    // The value of the pad is random until the first scan is finished. See 'read'.
+    if (err == ESP_OK) err = touch_pad_intr_clear(TOUCH_PAD_INTR_MASK_SCAN_DONE);
     if (err == ESP_OK) err = touch_pad_fsm_start();
 #else
     err = touch_pad_config(pad, threshold);
@@ -439,6 +448,8 @@ PRIMITIVE(read) {
   // 'touch_pad_read' function anymore.
   esp_err_t err = touch_pad_read(pad, &val);
 #else
+  // The raw bit is also set if the interrupt isn't enabled.
+  if (!RTCCNTL.int_raw.rtc_touch_scan_done) return process->null_object();
   uint32_t val;
   esp_err_t err = touch_pad_read_raw_data(pad, &val);
 #endif
