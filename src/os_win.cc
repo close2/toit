@@ -134,7 +134,7 @@ bool OS::get_process_cpu_times(int64* user_us, int64* system_us) {
 // at most one condition variable at a time, so it needs only one set.
 struct WaitHandles {
   HANDLE wakeup;  // An auto-reset event.
-  HANDLE timer;   // An auto-reset timer. Only allocated when needed.
+  HANDLE timer;   // A manual-reset timer. Only allocated when needed.
 };
 
 static pthread_key_t wait_handles_key;
@@ -164,14 +164,19 @@ static WaitHandles* current_wait_handles() {
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 
-static HANDLE current_wait_timer() {
-  WaitHandles* handles = current_wait_handles();
+static HANDLE ensure_wait_timer(WaitHandles* handles) {
   if (handles->timer == NULL) {
+    // Use a manual-reset timer so SetWaitableTimer() is guaranteed to clear any
+    // signaled state on both Windows and Wine (e.g. if wakeup and timer raced).
     handles->timer = CreateWaitableTimerExW(
-        NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        NULL,
+        NULL,
+        CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_ALL_ACCESS);
     if (handles->timer == NULL) {
       // Versions before Windows 10 1803 don't have high-resolution timers.
-      handles->timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+      handles->timer = CreateWaitableTimerExW(
+          NULL, NULL, CREATE_WAITABLE_TIMER_MANUAL_RESET, TIMER_ALL_ACCESS);
     }
     if (handles->timer == NULL) FATAL("CreateWaitableTimerEx() error: %lu", GetLastError());
   }
@@ -206,42 +211,53 @@ class ConditionVariable {
   }
 
   void wait() {
+    if (!mutex_->is_locked()) {
+      FATAL("wait on unlocked mutex");
+    }
+    Mutex* mutex = mutex_;
     ConditionVariableWaiter waiter(current_wait_handles()->wakeup);
     waiters_.append(&waiter);
-    mutex_->unlock();
+    mutex->unlock();
     DWORD result = WaitForSingleObject(waiter.wakeup, INFINITE);
     if (result != WAIT_OBJECT_0) FATAL("WaitForSingleObject() error: %lu", GetLastError());
-    mutex_->lock();
+    mutex->lock();
     // Whoever signaled has already removed the waiter from the list.
     ASSERT(waiter.signaled);
   }
 
   bool wait_us(int64 us) {
+    if (!mutex_->is_locked()) {
+      FATAL("wait on unlocked mutex");
+    }
     if (us <= 0LL) return false;
     // Avoid overflowing the computation of the timeout below. The delay can
     // come from user code (for example a timer deadline of int.MAX).
     if (us > OS::MAX_WAIT_US) us = OS::MAX_WAIT_US;
 
-    HANDLE timer = current_wait_timer();
-    ConditionVariableWaiter waiter(current_wait_handles()->wakeup);
+    Mutex* mutex = mutex_;
+    WaitHandles* wait_handles = current_wait_handles();
+    HANDLE timer = ensure_wait_timer(wait_handles);
+    ConditionVariableWaiter waiter(wait_handles->wakeup);
 
     LARGE_INTEGER timeout;
-    timeout.QuadPart = -us * 10;  // Units of 100 ns. Negative values are relative.
+    timeout.QuadPart = -us * 10LL;  // Units of 100 ns. Negative values are relative.
     // This also resets a timer that has expired.
     if (!SetWaitableTimer(timer, &timeout, 0, NULL, NULL, FALSE)) {
       FATAL("SetWaitableTimer() error: %lu", GetLastError());
     }
 
     waiters_.append(&waiter);
-    mutex_->unlock();
+    mutex->unlock();
     HANDLE handles[] = { waiter.wakeup, timer };
     DWORD result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
     if (result != WAIT_OBJECT_0 && result != WAIT_OBJECT_0 + 1) {
       FATAL("WaitForMultipleObjects() error: %lu", GetLastError());
     }
     bool timed_out = result == WAIT_OBJECT_0 + 1;
-    if (!timed_out) CancelWaitableTimer(timer);
-    mutex_->lock();
+    if (!timed_out && !CancelWaitableTimer(timer)) {
+      FATAL("CancelWaitableTimer() error: %lu", GetLastError());
+    }
+    mutex->lock();
 
     if (!waiter.signaled) {
       ASSERT(timed_out);
@@ -250,7 +266,9 @@ class ConditionVariable {
     }
     // If the signal arrived after the timeout, then the event is still set. The
     // next wait of this thread must not see it.
-    if (timed_out) ResetEvent(waiter.wakeup);
+    if (timed_out && !ResetEvent(waiter.wakeup)) {
+      FATAL("ResetEvent() error: %lu", GetLastError());
+    }
     return true;
   }
 
@@ -349,8 +367,12 @@ void OS::set_up() {
   SetConsoleOutputCP(CP_UTF8);  // Enable UTF-8 on the terminal.
   SetConsoleCP(CP_UTF8);  // Enable UTF-8 on the input.
   ASSERT(sizeof(void*) == sizeof(pthread_t));
-  (void) pthread_key_create(&thread_key, null);
-  (void) pthread_key_create(&wait_handles_key, &delete_wait_handles);
+  if (pthread_key_create(&thread_key, null) != 0) {
+    FATAL("pthread_key_create failed");
+  }
+  if (pthread_key_create(&wait_handles_key, &delete_wait_handles) != 0) {
+    FATAL("pthread_key_create failed");
+  }
   Thread::ensure_system_thread();
   set_up_mutexes();
 }
