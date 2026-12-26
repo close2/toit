@@ -122,19 +122,33 @@ class OpenOcd:
 
   /** Waits until OpenOCD has written the port of its Tcl server to the log. */
   static wait-for-tcl-port_ process/pipe.Process log-path/string -> int:
-    prefix := "Listening on port "
-    suffix := " for tcl connections"
     while true:
       log := (file.read-contents log-path).to-string-non-throwing
-      end := log.index-of suffix
-      if end >= 0:
-        start := log.index-of --last prefix 0 end
-        return int.parse log[start + prefix.size..end]
-      stopped := not catch: with-timeout --ms=10: process.wait
-      if stopped: throw "OpenOCD stopped with exit code $process.exit-code"
+      if port := parse-tcl-port_ log: return port
+      stopped := not catch --unwind=(: it != DEADLINE-EXCEEDED-ERROR):
+        with-timeout --ms=10: process.wait
+      if stopped:
+        if code := process.exit-code:
+          throw "OpenOCD stopped with exit code $code"
+        signal := process.exit-signal
+        throw "OpenOCD stopped with signal $(pipe.signal-to-string signal)"
       // Also stops the loop when the deadline of the caller has expired. The
       // 'catch' above ignores that exception.
       sleep --ms=50
+
+  /** Parses the Tcl server port from an OpenOCD log, or returns null if absent. */
+  static parse-tcl-port_ log/string -> int?:
+    prefix := "Listening on port "
+    suffix := " for tcl connections"
+    log.split "\n": | line/string |
+      trimmed := line.trim
+      end := trimmed.index-of suffix
+      if end < 0: continue.split
+      start := trimmed.index-of --last prefix 0 end
+      if start < 0: continue.split
+      port := int.parse trimmed[start + prefix.size..end] --if-error=: null
+      if port and 1 <= port <= 65535: return port
+    return null
 
   with-process_ command/List log-path/string [block]:
     log := file.Stream.for-write log-path
