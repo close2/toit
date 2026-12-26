@@ -177,10 +177,92 @@ int touch_pad_to_pin_num(touch_pad_t pad) {
 static bool should_keep_touch_active = false;
 static bool touch_is_initialized = false;
 static int touch_user_count = 0;
+// The pads that are open, or that are kept alive for waking up from deep sleep.
+static uint32 configured_pads = 0;
 
 void keep_touch_active() {
   should_keep_touch_active = true;
 }
+
+// Pads with a threshold of 0 don't wake up the chip.
+static bool is_wakeup_pad(touch_pad_t pad) {
+  if (!should_keep_touch_active || (configured_pads & (1 << pad)) == 0) return false;
+#ifdef CONFIG_IDF_TARGET_ESP32
+  uint16_t threshold = 0;
+#else
+  uint32_t threshold = 0;
+#endif
+  return touch_pad_get_thresh(pad, &threshold) == ESP_OK && threshold != 0;
+}
+
+bool is_touch_wakeup_pin(int num) {
+  touch_pad_t pad = get_touch_pad(num);
+  return pad != kInvalidTouchPad && is_wakeup_pad(pad);
+}
+
+#ifdef CONFIG_IDF_TARGET_ESP32
+
+static void disable_pad(touch_pad_t pad) {
+  touch_pad_set_thresh(pad, 0);
+  configured_pads &= ~(1 << pad);
+}
+
+void touch_on_deep_sleep_start() {}
+
+#else
+
+static void disable_pad(touch_pad_t pad) {
+  if ((configured_pads & (1 << pad)) == 0) return;
+  configured_pads &= ~(1 << pad);
+  if (!touch_is_initialized) return;
+  // The threshold is relative to the untouched value. A threshold of 0 is thus
+  // the most sensitive one, and doesn't disable the pad. The pad must be
+  // removed from the scan.
+  touch_pad_fsm_stop();
+  touch_pad_clear_channel_mask(1 << pad);
+  touch_pad_set_thresh(pad, 0);
+  if (configured_pads != 0) touch_pad_fsm_start();
+}
+
+void touch_on_deep_sleep_start() {
+  if (!should_keep_touch_active || !touch_is_initialized) return;
+
+  uint32 wakeup_pads = 0;
+  int count = 0;
+  touch_pad_t last = kInvalidTouchPad;
+  for (int i = TOUCH_PAD_NUM1; i < TOUCH_PAD_MAX; i++) {
+    touch_pad_t pad = static_cast<touch_pad_t>(i);
+    if (!is_wakeup_pad(pad)) continue;
+    wakeup_pads |= 1 << pad;
+    count++;
+    last = pad;
+  }
+
+  touch_pad_fsm_stop();
+  uint32 unused_pads = configured_pads & ~wakeup_pads;
+  if (unused_pads != 0) touch_pad_clear_channel_mask(unused_pads);
+  if (count == 0) return;
+
+  if (count != 1) {
+    // The hardware only has one sleep channel. Without it, the ESP-IDF leaves
+    // the scan of all pads running.
+    touch_pad_fsm_start();
+    return;
+  }
+
+  // The sleep channel has its own benchmark and threshold. Enabling it resets
+  // the benchmark and sets the threshold to the maximum, so the threshold must
+  // be set afterwards. Wait for the new benchmark, as the ESP-IDF example does.
+  uint32_t threshold = 0;
+  touch_pad_get_thresh(last, &threshold);
+  touch_pad_sleep_channel_enable(last, true);
+  touch_pad_sleep_channel_enable_proximity(last, false);
+  touch_pad_fsm_start();
+  vTaskDelay(pdMS_TO_TICKS(100));
+  touch_pad_sleep_set_threshold(last, threshold);
+}
+
+#endif
 
 class TouchResourceGroup : public ResourceGroup {
  public:
@@ -216,7 +298,8 @@ class TouchResourceGroup : public ResourceGroup {
 
     // Reset the threshold so it's not use for deep-sleep wake-ups.
     if (!should_keep_touch_active) {
-      touch_pad_set_thresh(pad, 0);
+      Locker locker(OS::resource_mutex());
+      disable_pad(pad);
     }
 
     // Apparently there is nothing else to do to free touch pins.
@@ -297,18 +380,23 @@ PRIMITIVE(use) {
   ByteArray* proxy = process->object_heap()->allocate_proxy();
   if (proxy == null) FAIL(ALLOCATION_FAILED);
 
+  esp_err_t err;
+  {
+    Locker locker(OS::resource_mutex());
 #if CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
-  // On S2/S3, 'touch_pad_config' must be called while the FSM is stopped, and
-  // 'touch_pad_set_fsm_mode' only selects the mode - the FSM must be started
-  // explicitly with 'touch_pad_fsm_start' before 'touch_pad_read_raw_data'
-  // returns fresh values.
-  touch_pad_fsm_stop();
-  esp_err_t err = touch_pad_config(pad);
-  if (err == ESP_OK) err = touch_pad_set_thresh(pad, threshold);
-  if (err == ESP_OK) err = touch_pad_fsm_start();
+    // On S2/S3, 'touch_pad_config' must be called while the FSM is stopped, and
+    // 'touch_pad_set_fsm_mode' only selects the mode - the FSM must be started
+    // explicitly with 'touch_pad_fsm_start' before 'touch_pad_read_raw_data'
+    // returns fresh values.
+    touch_pad_fsm_stop();
+    err = touch_pad_config(pad);
+    if (err == ESP_OK) err = touch_pad_set_thresh(pad, threshold);
+    if (err == ESP_OK) err = touch_pad_fsm_start();
 #else
-  esp_err_t err = touch_pad_config(pad, threshold);
+    err = touch_pad_config(pad, threshold);
 #endif
+    if (err == ESP_OK) configured_pads |= 1 << pad;
+  }
   if (err != ESP_OK) return Primitive::os_error(err, process);
 
   // The reservation now belongs to the resource and is released on close.
@@ -328,7 +416,10 @@ PRIMITIVE(unuse) {
   // This call is an explicit 'close' call, so make sure the touch pad is deactived.
   // Unregistering the resource won't do that if we have to keep the touch pad alive for
   // deep sleep.
-  touch_pad_set_thresh(pad, 0);
+  {
+    Locker locker(OS::resource_mutex());
+    disable_pad(pad);
+  }
   resource_group->unregister_resource(resource);
   resource_proxy->clear_external_address();
 
