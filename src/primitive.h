@@ -478,6 +478,7 @@ namespace toit {
   PRIMITIVE(pm_lock_acquire, 1)              \
   PRIMITIVE(pm_lock_release, 1)              \
   PRIMITIVE(pm_locks_dump, 0)                \
+  PRIMITIVE(wifi_time, 1)                    \
 
 #define MODULE_EC618(PRIMITIVE)              \
   PRIMITIVE(console_uart_id, 0)              \
@@ -560,6 +561,7 @@ namespace toit {
   PRIMITIVE(errors_underrun, 1)              \
   PRIMITIVE(errors_overrun, 1)               \
   PRIMITIVE(configure_buffered, 14)          \
+  PRIMITIVE(received, 2)                     \
 
 #define MODULE_SPI(PRIMITIVE)                \
   PRIMITIVE(init, 3)                         \
