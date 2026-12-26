@@ -35,7 +35,8 @@ test-replaced-provider --uninstall/bool:
   provider := Provider
   provider.install
   // The provider is gone, because it was uninstalled, or because its process stopped.
-  pid := uninstall ? Process.current.id : 0x7fff_fff0
+  // Process ids are small integers, which only have 31 bits on 32-bit platforms.
+  pid := uninstall ? Process.current.id : 0x3fff_fff0
   gone := [pid, 1234, "gone", 0, 1, services.ServiceProvider.PRIORITY-PREFERRED, null]
   service := [
     Process.current.id, provider._ids_[0], "ok", 0, 1, services.ServiceProvider.PRIORITY-NORMAL, null
