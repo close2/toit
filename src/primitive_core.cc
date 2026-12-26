@@ -2583,20 +2583,26 @@ PRIMITIVE(encode_error) {
   // Compute the size first, so that we only need memory for the result. An error that
   // is thrown when there is little memory left should keep its type and its trace.
   Interpreter* interpreter = process->scheduler_thread()->interpreter();
-  UnownedBuffer counter(ProgramOrientedEncoder::MAX_ERROR_SIZE);
+  uint8 short_error[ProgramOrientedEncoder::SHORT_ERROR_SIZE];
+  UnownedBuffer first(short_error, sizeof(short_error), ProgramOrientedEncoder::MAX_ERROR_SIZE);
   interpreter->store_stack();
-  ProgramOrientedEncoder(process->program(), &counter).encode_error(type, message, process->task()->stack());
+  ProgramOrientedEncoder(process->program(), &first).encode_error(type, message, process->task()->stack());
   interpreter->load_stack();
-  word size = counter.size();
-  if (counter.has_overflow()) FAIL(OUT_OF_BOUNDS);
+  word size = first.size();
+  if (first.has_overflow()) FAIL(OUT_OF_BOUNDS);
   ByteArray* result = process->allocate_byte_array(size);
   if (result == null) FAIL(ALLOCATION_FAILED);
-  UnownedBuffer buffer(ByteArray::Bytes(result).address(), size);
-  interpreter->store_stack();
-  bool success = ProgramOrientedEncoder(process->program(), &buffer)
-      .encode_error(type, message, process->task()->stack());
-  interpreter->load_stack();
-  if (!success) FATAL("error changed while it was encoded");
+  uint8* address = ByteArray::Bytes(result).address();
+  if (first.is_complete()) {
+    memcpy(address, short_error, size);
+  } else {
+    UnownedBuffer buffer(address, size);
+    interpreter->store_stack();
+    bool success = ProgramOrientedEncoder(process->program(), &buffer)
+        .encode_error(type, message, process->task()->stack());
+    interpreter->load_stack();
+    if (!success) FATAL("error changed while it was encoded");
+  }
   return result;
 }
 
