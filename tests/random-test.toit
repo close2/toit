@@ -17,7 +17,7 @@ main:
 
 test-largest:
   ba := ByteArray 4
-  LITTLE-ENDIAN.put-uint32 ba 0 19851305
+  LITTLE-ENDIAN.put-uint32 ba 0 233364196
   set-random-seed ba
   top := random
   // With this seed, the internal call to random will roll 268435455.
@@ -51,6 +51,11 @@ test-similar-seeds:
 test-long-seeds:
   prefix := "a prefix with more than 16 bytes "
   expect-not-equals (numbers "$(prefix)1") (numbers "$(prefix)2")
+  // Non-contiguous io.Data seeds must also use all bytes and match raw bytes.
+  expect-equals (numbers "$(prefix)1") (numbers (FakeData "$(prefix)1".to-byte-array))
+  expect-not-equals
+      numbers (FakeData "$(prefix)1".to-byte-array)
+      numbers (FakeData "$(prefix)2".to-byte-array)
 
 test-zero-seeds:
   seen := {}
@@ -59,6 +64,10 @@ test-zero-seeds:
     expect (values.any: it != 0)
     seen.add "$values"
   expect-equals 7 seen.size
+  // Different seed lengths must not cancel out against the first chunk.
+  expect-not-equals (numbers #[]) (numbers #[0x0f])
+  expect-not-equals (numbers #[0]) (numbers #[1, 0])
+  expect-not-equals (numbers #[0, 0]) (numbers #[3, 0, 0])
 
 test-small-numbers:
   // A number below 2^28 is made from a single call.
@@ -69,8 +78,11 @@ test-small-numbers:
     expect-list-equals expected (List 100: random n)
 
 test-large-numbers:
+  expect-equals 0 (random 0)
+  expect-equals 0 (random -1)
+  expect-equals 0 (random int.MIN)
   set-random-seed "large"
-  [0x1000_0001, 1 << 29, 3_000_000_000, 1 << 40, 3 << 61, int.MAX].do: | n/int |
+  [0x1000_0001, 1 << 29, 3_000_000_000, 1 << 40, 1 << 62, (1 << 62) + 1, 3 << 61, int.MAX].do: | n/int |
     low-bits := List 8: 0
     quarters := List 4: 0
     4000.repeat:
@@ -84,7 +96,7 @@ test-large-numbers:
 
 test-ranges:
   set-random-seed "ranges"
-  [[-5, 5], [1 << 40, (1 << 40) + 10], [-(1 << 40), 1 << 40], [int.MIN, int.MAX], [-(1 << 62), int.MAX]].do: | range/List |
+  [[-5, 5], [1 << 40, (1 << 40) + 10], [-(1 << 40), 1 << 40], [int.MIN, 0], [-1, int.MAX], [int.MIN, int.MAX], [-(1 << 62), int.MAX]].do: | range/List |
     start/int := range[0]
     end/int := range[1]
     middle := start / 2 + end / 2
@@ -97,3 +109,12 @@ test-ranges:
   expect-equals 7 (random 7 8)
   expect-equals 7 (random 7 7)
   expect-equals 7 (random 7 6)
+  expect-equals int.MIN (random int.MIN (int.MIN + 1))
+  expect-equals (int.MAX - 1) (random (int.MAX - 1) int.MAX)
+  expect-equals int.MIN (random int.MIN int.MIN)
+  expect-equals int.MAX (random int.MAX int.MAX)
+  // Inverted ranges whose difference would underflow signed int64.
+  expect-equals 1 (random 1 int.MIN)
+  expect-equals 10 (random 10 int.MIN)
+  expect-equals int.MAX (random int.MAX (int.MIN + 1))
+  expect-equals int.MAX (random int.MAX int.MIN)

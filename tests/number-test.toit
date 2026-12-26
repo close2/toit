@@ -1041,9 +1041,9 @@ test-minus:
 
 test-random:
   set-random-seed "ostehaps"
-  expect-equals 189 (random 256)
-  expect-equals 183 (random 256)
-  expect-equals 211 (random 256)
+  expect-equals 178 (random 256)
+  expect-equals 194 (random 256)
+  expect-equals 85 (random 256)
 
 test-comparison:
   expect -1 < (id 1)

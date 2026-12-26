@@ -143,8 +143,9 @@ random n/int:
 
 /** Returns a pseudo-random number from $start to $end - 1. */
 random start/int end/int:
+  if start >= end: return start
   n := end - start
-  if n < 0 and start < end:
+  if n < 0:
     // The size of the range overflowed. It contains at least half of all integers.
     while true:
       value := random-64_
@@ -163,10 +164,7 @@ All bytes of the $seed are used. The same seed always leads to the same numbers,
 */
 set-random-seed seed/io.Data -> none:
   #primitive.core.random-seed:
-    if it == "WRONG_BYTES_TYPE":
-      set-random-seed (ByteArray.from seed 0 (min seed.byte-size 16))
-    else:
-      throw it
+    io.primitive-redo-io-data_ it seed: set-random-seed it
 
 random-add-entropy_ data/io.Data -> none:
   #primitive.core.add-entropy: | error |

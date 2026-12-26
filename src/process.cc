@@ -400,9 +400,11 @@ static uint64 mix_seed(uint64 x) {
 
 void Process::random_seed(const uint8* buffer, size_t size) {
   // The generator itself mixes badly: similar states give similar numbers.
-  // Different seeds of the same size up to 16 bytes give different states.
-  uint64 s0 = 0xdefa17 + size;
-  uint64 s1 = 0xf00baa;
+  // Mix the original size into s1 and the finalizer so seeds of different
+  // lengths don't cancel out against the first chunk.
+  uint64 orig_size = size;
+  uint64 s0 = 0xdefa17ull;
+  uint64 s1 = 0xf00baaull + orig_size;
   do {
     uint64 chunk = 0;
     size_t chunk_size = Utils::min(size, sizeof(chunk));
@@ -413,9 +415,9 @@ void Process::random_seed(const uint8* buffer, size_t size) {
     s0 = s1;
     s1 = mixed;
   } while (size > 0);
-  s0 = mix_seed(s0 + s1);
+  s0 = mix_seed(s0 + s1 + orig_size);
   // The generator only returns zeros if its state is zero.
-  if (s0 == 0 && s1 == 0) s0 = 0xdefa17;
+  if (s0 == 0 && s1 == 0) s0 = 0xdefa17ull;
   random_state0_ = s0;
   random_state1_ = s1;
   random_seeded_ = true;
