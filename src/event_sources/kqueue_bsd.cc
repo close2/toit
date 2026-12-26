@@ -22,6 +22,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -35,35 +36,6 @@
 
 namespace toit {
 
-enum {
-  kAdd,
-  kRemove,
-};
-
-bool write_full(int fd, uint8_t* data, word length) {
-  word offset = 0;
-  while (offset < length) {
-    word wrote = write(fd, data + offset, length - offset);
-    if (wrote < 0 && errno != EINTR) {
-      return false;
-    }
-    offset += wrote;
-  }
-  return true;
-}
-
-bool read_full(int fd, uint8_t* data, word length) {
-  word offset = 0;
-  while (offset < length) {
-    word wrote = read(fd, data + offset, length - offset);
-    if (wrote < 0 && errno != EINTR) {
-      return false;
-    }
-    offset += wrote;
-  }
-  return true;
-}
-
 KQueueEventSource* KQueueEventSource::instance_ = null;
 
 KQueueEventSource::KQueueEventSource()
@@ -72,27 +44,21 @@ KQueueEventSource::KQueueEventSource()
   ASSERT(instance_ == null);
   instance_ = this;
 
-  removed_ = OS::allocate_condition_variable(mutex());
-
   kqueue_fd_ = kqueue();
   if (kqueue_fd_ < 0) {
-    FATAL("failed allocating kqueue file descriptor: %d", errno)
+    FATAL("failed allocating kqueue file descriptor: %d", errno);
   }
+  fcntl(kqueue_fd_, F_SETFD, FD_CLOEXEC);
 
   int fds[2];
   if (pipe(fds) != 0) {
-    FATAL("failed allocating pipe file descriptors: %d", errno)
+    FATAL("failed allocating pipe file descriptors: %d", errno);
   }
+  fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+  fcntl(fds[1], F_SETFD, FD_CLOEXEC);
 
   control_read_ = fds[0];
   control_write_ = fds[1];
-
-  struct kevent event;
-  // Without EV_CLEAR, as the thread reads one command for each event. With it,
-  // there is only one event if several commands are written at the same time.
-  EV_SET(&event, control_read_, EVFILT_READ, EV_ADD, 0, 0, null);
-  int ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
-  if (ret != 0) FATAL("failed adding close fd: %d", ret);
 
   spawn();
 }
@@ -101,113 +67,72 @@ KQueueEventSource::~KQueueEventSource() {
   close(control_write_);
   join();
   close(kqueue_fd_);
-  OS::dispose(removed_);
 
   instance_ = null;
 }
 
 void KQueueEventSource::on_register_resource(Locker& locker, Resource* r) {
-  auto resource = static_cast<IntResource*>(r);
-  uint64_t cmd = resource->id();
-  cmd <<= 32;
-  cmd |= kAdd;
-  if (!write_full(control_write_, reinterpret_cast<uint8_t*>(&cmd), sizeof(cmd))) {
-    FATAL("failed to send 0x%llx to kqueue: %d", cmd, errno);
+  int id = static_cast<IntResource*>(r)->id();
+  struct kevent event;
+  EV_SET(&event, id, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, null);
+  int ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
+  if (ret != 0) FATAL("failed adding event/read: %d for id %d (errno %d)", ret, id, errno);
+
+  if (id > 0) {
+    EV_SET(&event, id, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, null);
+    ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
+    if (ret != 0) FATAL("failed adding event/write: %d for id %d (errno %d)", ret, id, errno);
   }
 }
 
 void KQueueEventSource::on_unregister_resource(Locker& locker, Resource* r) {
-  auto resource = static_cast<IntResource*>(r);
-  uint64_t cmd = resource->id();
-  cmd <<= 32;
-  cmd |= kRemove;
-  if (!write_full(control_write_, reinterpret_cast<uint8_t*>(&cmd), sizeof(cmd))) {
-    FATAL("failed to send 0x%llx to kqueue: %d", cmd, errno);
+  int id = static_cast<IntResource*>(r)->id();
+  struct kevent event;
+  EV_SET(&event, id, EVFILT_READ, EV_DELETE, 0, 0, null);
+  int ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
+  if (ret != 0) FATAL("failed removing event/read: %d for id %d (errno %d)", ret, id, errno);
+
+  if (id > 0) {
+    EV_SET(&event, id, EVFILT_WRITE, EV_DELETE, 0, 0, null);
+    ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
+    if (ret != 0) FATAL("failed removing event/write: %d for id %d (errno %d)", ret, id, errno);
   }
-  // Wait until the thread has closed the file descriptor. Otherwise the port of
-  // a socket could still be in use when the program opens it again.
-  // The thread handles the commands in the order in which they were sent.
-  uint64_t ticket = ++removals_sent_;
-  while (removals_done_ < ticket) OS::wait(removed_);
+  // Closing a serial port can block until its output has been sent.
+  Unlocker unlock(locker);
+  close(id);
 }
 
 void KQueueEventSource::entry() {
   while (true) {
-    struct kevent event;
-    int ready = kevent(kqueue_fd_, null, 0, &event, 1, null);
-    switch (ready) {
-      case 1: {
-        if (int(event.ident) == control_read_) {
-          if (event.flags & EV_EOF) {
-            close(control_read_);
-            return;
-          }
-
-          uint64_t cmd = 0;
-          if (!read_full(control_read_, reinterpret_cast<uint8_t*>(&cmd), sizeof(cmd))) {
-            FATAL("failed to receive 0x%llx in epoll: %d", cmd, errno);
-          }
-
-          int id = cmd >> 32;
-          switch (cmd & ((1LL << 32) - 1)) {
-            case kAdd: {
-              struct kevent event;
-              EV_SET(&event, id, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, null);
-              int ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
-              if (ret != 0) FATAL("failed adding event/read: %d for id %d", ret, id);
-
-              if (id > 0) {
-                EV_SET(&event, id, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, null);
-                ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
-                if (ret != 0) FATAL("failed adding event/write: %d for id %d", ret, id);
-              }
-            }
-            break;
-
-            case kRemove: {
-              struct kevent event;
-              EV_SET(&event, id, EVFILT_READ, EV_DELETE, 0, 0, null);
-              int ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
-              if (ret != 0) FATAL("failed removing event/read: %d for id %d", ret, id);
-
-              if (id > 0) {
-                EV_SET(&event, id, EVFILT_WRITE, EV_DELETE, 0, 0, null);
-                ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
-                if (ret != 0) FATAL("failed removing event/write: %d for id %d", ret, id);
-              }
-              close(id);
-              Locker locker(mutex());
-              removals_done_++;
-              OS::signal_all(removed_);
-            }
-            break;
-          }
-
-          continue;
-        }
-
-        Locker locker(mutex());
-        Resource* r = find_resource_by_id(locker, event.ident);
-        if (r != null) dispatch(locker, r, reinterpret_cast<word>(&event));
-        break;
-      }
-
-      case 0:
-        // No events (timeout), loop.
-        break;
-
-      case  -1: {
-        if (errno == EINTR) {
-          // No events (timeout), loop.
-          break;
-        }
-        // FALL THROUGH.
-      }
-
-      default:
-        FATAL("error waiting for kqueue events");
-        break;
+    // Wait without fetching the event. The resource of an event that was fetched
+    // without the lock could be gone by the time we get the lock, and its file
+    // descriptor could already belong to a different resource.
+    struct pollfd fds[] = {
+      { kqueue_fd_, POLLIN, 0 },
+      { control_read_, POLLIN, 0 },
+    };
+    if (poll(fds, 2, -1) == -1) {
+      if (errno == EINTR) continue;
+      FATAL("error waiting for kqueue events: %d", errno);
     }
+
+    if (fds[1].revents != 0) {
+      // The write end was closed. See `~KQueueEventSource`.
+      close(control_read_);
+      control_read_ = -1;
+      return;
+    }
+
+    Locker locker(mutex());
+    struct kevent event;
+    struct timespec timeout = { 0, 0 };
+    int ready = kevent(kqueue_fd_, null, 0, &event, 1, &timeout);
+    if (ready == -1 && errno != EINTR) {
+      FATAL("error fetching kqueue events: %d", errno);
+    }
+    if (ready != 1) continue;
+    Resource* r = find_resource_by_id(locker, event.ident);
+    if (r != null) dispatch(locker, r, reinterpret_cast<word>(&event));
   }
 }
 
