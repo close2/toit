@@ -38,7 +38,42 @@ class A extends Base with Mixin:
   constructor.named value:
     super value
 
+log := []
+
+mixin DeferMixin:
+  counter/int := 0
+  lambda/Lambda ::= ?
+
+  constructor:
+    x := 1
+    defer: log.add "mixin $x"
+    x++
+    counter = x
+    y := 10
+    lambda = :: y += x
+    defer: x += 100
+    super
+    x += 1000
+    increment := :: counter += x
+    increment.call
+
+class B extends Base with DeferMixin:
+  constructor value:
+    defer: log.add "class $value"
+    increment := :: value++
+    increment.call
+    defer: value += 10
+    super value
+    increment.call
+
 main:
+  b := B 1
+  expect-equals 2 b.value
+  // The increment runs before the cleanup, but after the update of 'x'.
+  expect-equals 1004 b.counter
+  expect-list-equals ["mixin 1102", "class 13"] log
+  expect-equals 1112 b.lambda.call
+
   [A 1, A.named 2].do: | a/A |
     expect a.constructor-is-done
     expect-equals 2 a.value
