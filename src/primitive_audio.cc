@@ -1213,11 +1213,13 @@ PRIMITIVE(normalize_bands) {
       uint32 fraction = interval < 11 ? level << (11 - interval) : level >> (interval - 11);
       fraction &= 0x3ff;
       const uint8* entry = gains.address() + (interval * 3 - 4) * 2;
-      int32 result = (read_int16_le(entry + 4) * static_cast<int32>(fraction)) >> 5;
-      result += read_int16_le(entry + 2) << 5;
-      result = (result * static_cast<int32>(fraction) + (1 << 14)) >> 15;
+      int64 result = (read_int16_le(entry + 4) * static_cast<int32>(fraction)) >> 5;
+      result += read_int16_le(entry + 2) * 32;
+      result = (result * fraction + (1 << 14)) >> 15;
       gain = result + read_int16_le(entry);
     }
+    // Only a wrong table has negative gains.
+    gain = Utils::max(static_cast<int64>(0), gain);
 
     int64 ratio = (signal * gain) >> 6;
     int64 compressed = ratio < (2 << 12) ? (ratio * ratio) >> 20 : (ratio >> 6) - (1 << 6);
