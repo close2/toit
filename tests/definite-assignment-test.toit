@@ -22,6 +22,15 @@ main:
   expect-equals "v2" (in-returned-lambda 2)
   expect-equals 7 (in-unreachable-block true)
 
+  expect-equals 1 (return-with-defer true)
+  expect-equals 2 (return-with-defer false)
+  expect-equals 1 (return-in-try true)
+  expect-equals 2 (return-in-try false)
+  expect-equals 4 (throw-in-finally 2)
+  expect-throw "x": throw-in-finally 1
+  expect-equals 3 (break-in-return true)
+  expect-equals 1 (break-in-return false)
+
   expect-equals 3 (A 3).field
   expect-throw "negative": A -1
 
@@ -100,6 +109,48 @@ in-unreachable-block condition:
     if x == 1: continue.map 1
     value = 2
     value
+
+return-with-defer condition:
+  x ::= ?
+  if CLEANUPS >= 0:
+    defer: CLEANUPS++
+    if condition:
+      x = 1
+      return x
+  x = 2
+  return x
+
+CLEANUPS := 0
+
+return-in-try condition:
+  x ::= ?
+  try:
+    if condition:
+      x = 1
+      return x
+  finally:
+    CLEANUPS++
+  x = 2
+  return x
+
+throw-in-finally y:
+  x ::= ?
+  try:
+    y++
+  finally:
+    if y == 2:
+      x = "x"
+      throw x
+  x = 4
+  return x
+
+break-in-return condition:
+  x := ?
+  while true:
+    return if condition: break
+    else: 1
+  x = 3
+  return x
 
 class A:
   field ::= ?
