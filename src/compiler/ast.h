@@ -51,6 +51,8 @@ class Node;
   V(While)                      \
   V(For)                        \
   V(TryFinally)                 \
+  V(TryCatch)                   \
+  V(CatchClause)                \
   V(Defer)                      \
   V(Return)                     \
   V(Unary)                      \
@@ -728,6 +730,61 @@ class TryFinally : public Expression {
   Sequence* body_;
   List<Parameter*> handler_parameters_;
   Sequence* handler_;
+};
+
+/// A `catch` clause of a [TryCatch].
+class CatchClause : public Expression {
+ public:
+  CatchClause(Identifier* name,
+              Expression* type,
+              Identifier* trace,
+              Expression* condition,
+              Sequence* body)
+      : name_(name)
+      , type_(type)
+      , trace_(trace)
+      , condition_(condition)
+      , body_(body) {}
+  IMPLEMENTS(CatchClause)
+
+  /// The name of the variable for the exception. May be null.
+  Identifier* name() const { return name_; }
+  /// The type the exception must have. May be null.
+  Expression* type() const { return type_; }
+  /// The name of the variable for the stack trace. May be null.
+  Identifier* trace() const { return trace_; }
+  /// May be null.
+  Expression* condition() const { return condition_; }
+  Sequence* body() const { return body_; }
+
+  Source::Range full_range() const override;
+
+ private:
+  Identifier* name_;
+  Expression* type_;
+  Identifier* trace_;
+  Expression* condition_;
+  Sequence* body_;
+};
+
+/// A `try` statement with `catch` clauses.
+///
+/// If there is also a `finally`, then this node is the body of a [TryFinally].
+class TryCatch : public Expression {
+ public:
+  TryCatch(Sequence* body, List<CatchClause*> clauses)
+      : body_(body)
+      , clauses_(clauses) {}
+  IMPLEMENTS(TryCatch)
+
+  Sequence* body() const { return body_; }
+  List<CatchClause*> clauses() const { return clauses_; }
+
+  Source::Range full_range() const override;
+
+ private:
+  Sequence* body_;
+  List<CatchClause*> clauses_;
 };
 
 /// A `defer` statement.

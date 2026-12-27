@@ -393,7 +393,30 @@ class DefiniteChecker : public Visitor {
     use(node->field(), node->range());
   }
 
+  void visit_try_catch(Sequence* node) {
+    auto dispatch = node->expressions()[1]->as_If();
+
+    auto entry_state = state_;
+    size_t assigned_start = assigned_.size();
+    // As for `finally`: the body is executed exactly once.
+    visit(node->try_catch_body()->body());
+    auto body_state = state_;
+
+    // The body can be interrupted at any point.
+    state_ = entry_state;
+    for (size_t i = assigned_start; i < assigned_.size(); i++) {
+      state_.mark_partially_defined(assigned_[i]);
+    }
+    visit(node->try_catch_matcher());
+    visit(dispatch->yes());
+    state_.merge(body_state);
+  }
+
   void visit_Sequence(Sequence* node) {
+    if (node->is_try_catch()) {
+      visit_try_catch(node);
+      return;
+    }
     auto old_locals = current_locals_;
     current_locals_.clear();
     for (auto expr : node->expressions()) {

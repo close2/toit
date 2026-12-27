@@ -1929,6 +1929,185 @@ List<ir::Local*> MethodResolver::_resolve_handler_parameters(List<ast::Parameter
   return ir_handler_parameters;
 }
 
+void MethodResolver::visit_CatchClause(ast::CatchClause* node) {
+  // Handled together with the `try`.
+  UNREACHABLE();
+}
+
+/// Transforms
+///
+/// ```
+/// try:
+///   BODY
+/// catch e/Type trace if CONDITION:
+///   HANDLER
+/// ```
+///
+/// into
+///
+/// ```
+/// index := null
+/// exception := try-catch_
+///   (: | value trace |
+///     if index == null and value is Type:
+///       e := value as Type
+///       if CONDITION: index = 0
+///     index != null)
+///   (: BODY)
+/// if exception:
+///   e := exception.value as Type
+///   trace := exception.trace
+///   HANDLER
+/// ```
+///
+/// The conditions run before the stack is unwound. The handler runs afterwards, and isn't
+///   in a block. It can thus leave the method or a loop without the cost of a
+///   non-local return.
+void MethodResolver::visit_TryCatch(ast::TryCatch* node) {
+  auto range = node->selection_range();
+  LocalScope try_scope(scope_);
+  scope_ = &try_scope;
+
+  auto new_identifier = [&](const char* name) {
+    auto result = zone_new<ast::Identifier>(Symbol::fresh(Symbol::synthetic(name)));
+    result->set_range(range);
+    return result;
+  };
+  // Defines a local with the given name, and the type of the value.
+  auto define = [&](ast::Identifier* name, ir::Expression* value) {
+    auto declaration = zone_new<ast::DeclarationLocal>(Token::DEFINE, name, null, null);
+    declaration->set_range(name->selection_range());
+    return _define(declaration, value);
+  };
+  auto reference = [&](ast::Identifier* name) { return resolve_expression(name, null); };
+  auto null_literal = [&]() { return zone_new<ir::LiteralNull>(range); };
+  auto is_equal = [&](ir::Expression* left, ir::Expression* right) {
+    ast::Binary comparison(Token::EQ, null, null);
+    comparison.set_range(range);
+    return _binary_operator(&comparison, left, right);
+  };
+  auto clauses = node->clauses();
+  auto types = ListBuilder<ir::Type>::allocate(clauses.length());
+  for (int i = 0; i < clauses.length(); i++) {
+    auto type = clauses[i]->type();
+    types[i] = type == null ? ir::Type::any() : resolve_type(type, false);
+    if (types[i].is_none()) {
+      report_error(type, "'none' is not a valid type for an exception");
+      types[i] = ir::Type::any();
+    }
+    bool catches_all = types[i].is_any() && clauses[i]->condition() == null;
+    if (catches_all && i != clauses.length() - 1) {
+      report_error(clauses[i + 1], "This clause is never used, as the previous one catches everything");
+    }
+  }
+  auto typecheck = [&](ir::Typecheck::Kind kind, ir::Expression* value, ir::Type type) -> ir::Expression* {
+    if (type.is_any()) return value;
+    return zone_new<ir::Typecheck>(kind, value, type, type.klass()->name(), range);
+  };
+
+  auto index_name = new_identifier("<catch-index>");
+  auto exception_name = new_identifier("<caught>");
+  auto value_name = new_identifier("<value>");
+  auto trace_name = new_identifier("<trace>");
+  auto define_index = define(index_name, null_literal());
+
+  auto create_parameter = [&](ast::Identifier* name) {
+    auto result = zone_new<ast::Parameter>(name, null, null, false, false, false);
+    result->set_range(range);
+    return result;
+  };
+  auto parameters = ListBuilder<ast::Parameter*>::build(create_parameter(value_name),
+                                                        create_parameter(trace_name));
+  bool has_implicit_it_parameter;
+  bool may_mutate_final;
+  auto matcher = _create_block(node, parameters, [&]() -> ir::Expression* {
+    ListBuilder<ir::Expression*> expressions;
+    for (int i = 0; i < clauses.length(); i++) {
+      auto clause = clauses[i];
+      LocalScope clause_scope(scope_);
+      scope_ = &clause_scope;
+      auto index_lookup = lookup(index_name);
+      auto index_local = index_lookup.entry.single()->as_Local();
+      index_local->register_mutation();
+      ir::Expression* match = _typed_assign_local(index_local,
+                                                  index_lookup.block_depth,
+                                                  zone_new<ir::LiteralInteger>(i, range),
+                                                  range);
+      if (clause->condition() != null) {
+        ListBuilder<ir::Expression*> with_condition;
+        if (clause->name() != null) {
+          auto value = typecheck(ir::Typecheck::AS_CHECK, reference(value_name), types[i]);
+          with_condition.add(define(clause->name(), value));
+        }
+        if (clause->trace() != null) {
+          with_condition.add(define(clause->trace(), reference(trace_name)));
+        }
+        auto condition = resolve_expression(clause->condition(), "Condition can't be a block");
+        with_condition.add(zone_new<ir::If>(condition, match, null_literal(), range));
+        match = zone_new<ir::Sequence>(with_condition.build(), range);
+      }
+      if (!types[i].is_any()) {
+        auto is_check = typecheck(ir::Typecheck::IS_CHECK, reference(value_name), types[i]);
+        match = zone_new<ir::If>(is_check, match, null_literal(), range);
+      }
+      if (i != 0) {
+        match = zone_new<ir::If>(is_equal(reference(index_name), null_literal()), match, null_literal(), range);
+      }
+      expressions.add(match);
+      scope_ = clause_scope.outer();
+    }
+    expressions.add(zone_new<ir::Not>(is_equal(reference(index_name), null_literal()), range));
+    return zone_new<ir::Sequence>(expressions.build(), range);
+  }, has_implicit_it_parameter=false, may_mutate_final=false, Symbol::invalid());
+
+  auto body = _create_block(node, List<ast::Parameter*>(), [&]() -> ir::Expression* {
+    // The value of the body isn't used.
+    return zone_new<ir::Sequence>(list_of(_resolve_sequence(node->body(), true), null_literal()), range);
+  }, has_implicit_it_parameter=false, may_mutate_final=true, Symbol::invalid());
+
+  auto call = _call_runtime(Symbols::try_catch_, list_of(matcher, body), range);
+  auto define_exception = define(exception_name, call);
+
+  auto exception_field = [&](Symbol name) {
+    auto dot = zone_new<ir::Dot>(reference(exception_name), name);
+    return zone_new<ir::CallVirtual>(dot,
+                                     CallShape::for_instance_getter(),
+                                     List<ir::Expression*>(),
+                                     range);
+  };
+  ir::Expression* handlers = null;
+  auto ir_handlers = ListBuilder<ir::Expression*>::allocate(clauses.length());
+  for (int i = 0; i < clauses.length(); i++) {
+    auto clause = clauses[i];
+    LocalScope clause_scope(scope_);
+    scope_ = &clause_scope;
+    ListBuilder<ir::Expression*> expressions;
+    if (clause->name() != null) {
+      auto value = typecheck(ir::Typecheck::AS_CHECK, exception_field(Symbols::value), types[i]);
+      expressions.add(define(clause->name(), value));
+    }
+    if (clause->trace() != null) {
+      expressions.add(define(clause->trace(), exception_field(Symbols::trace)));
+    }
+    expressions.add(_resolve_sequence(clause->body(), true));
+    ir_handlers[i] = zone_new<ir::Sequence>(expressions.build(), clause->selection_range());
+    scope_ = clause_scope.outer();
+  }
+  for (int i = clauses.length() - 1; i >= 0; i--) {
+    handlers = handlers == null
+        ? ir_handlers[i]
+        : zone_new<ir::If>(is_equal(reference(index_name), zone_new<ir::LiteralInteger>(i, range)),
+                           ir_handlers[i],
+                           handlers,
+                           range);
+  }
+  auto dispatch = zone_new<ir::If>(reference(exception_name), handlers, null_literal(), range);
+  auto try_catch = ir::Sequence::create_try_catch(matcher, body, define_exception, dispatch, range);
+
+  scope_ = try_scope.outer();
+  push(zone_new<ir::Sequence>(list_of(define_index, static_cast<ir::Expression*>(try_catch)), range));
+}
+
 void MethodResolver::visit_TryFinally(ast::TryFinally* node) {
   ast::Block ast_block(node->body(), List<ast::Parameter*>());
   ast_block.set_range(node->selection_range());

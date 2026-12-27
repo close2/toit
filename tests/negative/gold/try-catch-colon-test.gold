@@ -1,0 +1,10 @@
+tests/negative/try-catch-colon-test.toit:8:3: error: Missing colon for 'catch'
+  catch e
+  ^~~~~
+tests/negative/try-catch-colon-test.toit:13:3: error: Missing colon for 'catch'
+  catch e/string if e.size == 1
+  ^~~~~
+tests/negative/try-catch-colon-test.toit:13:28: error: Can't call result of evaluating expression
+  catch e/string if e.size == 1
+                           ^~
+Compilation failed

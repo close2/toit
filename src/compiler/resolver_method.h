@@ -369,6 +369,8 @@ class MethodResolver : public ast::Visitor {
   void visit_Sequence(ast::Sequence* node);
   void visit_DeclarationLocal(ast::DeclarationLocal* node);
   void visit_TryFinally(ast::TryFinally* node);
+  void visit_TryCatch(ast::TryCatch* node);
+  void visit_CatchClause(ast::CatchClause* node);
   void visit_Defer(ast::Defer* node);
   void visit_If(ast::If* node);
   void visit_loop(ast::Node* node,

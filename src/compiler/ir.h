@@ -1081,8 +1081,30 @@ class Sequence : public Expression {
     return expressions().last()->is_block();
   }
 
+  /// Creates the sequence for a `try` with `catch` clauses.
+  ///
+  /// The [call] executes the [body], and asks the [matcher] whether an exception is caught.
+  ///   It defines a variable that is null, if the program continues after the `try`. Otherwise it
+  ///   is the caught exception, and the [dispatch] executes the clause.
+  static Sequence* create_try_catch(Code* matcher,
+                                    Code* body,
+                                    Expression* call,
+                                    Expression* dispatch,
+                                    Source::Range range) {
+    auto result = zone_new<Sequence>(ListBuilder<Expression*>::build(call, dispatch), range);
+    result->matcher_ = matcher;
+    result->body_ = body;
+    return result;
+  }
+  bool is_try_catch() const { return body_ != null; }
+  Code* try_catch_matcher() const { return matcher_; }
+  Code* try_catch_body() const { return body_; }
+
  private:
    List<Expression*> expressions_;
+   // Only set for `try` with `catch` clauses.
+   Code* matcher_ = null;
+   Code* body_ = null;
 };
 
 class Builtin : public Node {

@@ -1342,7 +1342,7 @@ Expression* Parser::parse_expression(bool allow_colon) {
   } else if (current_token() == Token::FOR) {
     return parse_for();
   } else if (current_token() == Token::TRY) {
-    return parse_try_finally();
+    return parse_try();
   } else if (current_token() == Token::RETURN) {
     consume();
     if (is_current_token_attached() && current_token() == Token::PERIOD &&
@@ -1782,7 +1782,7 @@ Expression* Parser::parse_for() {
   return NEW_NODE(zone_new<For>(initializer, condition, update, body), range);
 }
 
-Expression* Parser::parse_try_finally() {
+Expression* Parser::parse_try() {
   ASSERT(current_token() == Token::TRY);
   auto range = current_range();
   auto error_range = range;
@@ -1798,12 +1798,30 @@ Expression* Parser::parse_try_finally() {
   }
   error_range = current_range();
   Sequence* body = parse_sequence();
-  if (current_token() == Token::DEDENT) {
-    if (peek_token() == Token::FINALLY &&
+  // Consumes the dedent, if the `try` continues with a `catch` or a `finally`.
+  auto continue_after_dedent = [&]() {
+    if (current_token() != Token::DEDENT) return;
+    auto& next = peek_state(1);
+    bool is_catch = next.token == Token::IDENTIFIER && next.scanner_state.data == Symbols::catch_;
+    if ((is_catch || next.token == Token::FINALLY) &&
         indentation_stack_.top_indentation() == current_indentation() &&
         indentation_stack_.is_outmost(IndentationStack::TRY)) {
       consume();
     }
+  };
+  continue_after_dedent();
+  ListBuilder<CatchClause*> clauses;
+  while (at_pseudo(Symbols::catch_)) {
+    clauses.add(parse_catch_clause());
+    continue_after_dedent();
+  }
+  if (!clauses.is_empty()) {
+    auto try_catch = NEW_NODE(zone_new<TryCatch>(body, clauses.build()), range);
+    if (current_token() != Token::FINALLY) {
+      end_multiline_construct(IndentationStack::TRY);
+      return try_catch;
+    }
+    body = NEW_NODE(zone_new<Sequence>(ListBuilder<Expression*>::build(try_catch)), range);
   }
   List<Parameter*> handler_parameters;
   if (current_token() == Token::FINALLY) {
@@ -1817,11 +1835,42 @@ Expression* Parser::parse_try_finally() {
     bool has_parameters;
     handler_parameters = parse_block_parameters(&has_parameters);
   } else if (!encountered_error) {
-    report_error("Missing 'finally' block");
+    report_error("Missing 'catch' or 'finally' block");
   }
   Sequence* handler = parse_sequence();
   end_multiline_construct(IndentationStack::TRY);
   return NEW_NODE(zone_new<TryFinally>(body, handler_parameters, handler), range);
+}
+
+/// Parses `catch name/Type trace if condition: body`. Everything but the body is optional.
+CatchClause* Parser::parse_catch_clause() {
+  ASSERT(at_pseudo(Symbols::catch_));
+  auto range = current_range();
+  consume();
+  Identifier* name = null;
+  Expression* type = null;
+  Identifier* trace = null;
+  Expression* condition = null;
+  // The colon ends the clause's header. It must not start a block of the condition.
+  switch_multiline_construct(IndentationStack::TRY, IndentationStack::IF_CONDITION);
+  if (current_token() == Token::IDENTIFIER) {
+    name = parse_identifier();
+    if (current_token() == Token::DIV) type = parse_type(true);
+    if (current_token() == Token::IDENTIFIER) trace = parse_identifier();
+  }
+  if (current_token() == Token::IF) {
+    consume();
+    condition = parse_expression(true);
+  }
+  if (current_token_if_delimiter() == Token::COLON) {
+    delimit_with(Token::COLON);
+  } else {
+    report_error(range, "Missing colon for 'catch'");
+    if (!at_newline()) skip_to_end_of_multiline_construct();
+  }
+  switch_multiline_construct(IndentationStack::IF_CONDITION, IndentationStack::TRY);
+  auto body = parse_sequence();
+  return NEW_NODE(zone_new<CatchClause>(name, type, trace, condition, body), range);
 }
 
 /// Whether the parser is at a `defer` statement.

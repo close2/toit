@@ -1,7 +1,7 @@
 tests/negative/try-test.toit:6:6: error: Missing colon after 'try'
   try
      ^
-tests/negative/try-test.toit:10:15: error: Missing 'finally' block
+tests/negative/try-test.toit:10:15: error: Missing 'catch' or 'finally' block
     unresolved
               ^
 tests/negative/try-test.toit:14:10: error: Missing colon after finally

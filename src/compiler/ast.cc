@@ -131,6 +131,19 @@ void TraversingVisitor::visit_TryFinally(TryFinally* node) {
   }
 }
 
+void TraversingVisitor::visit_TryCatch(TryCatch* node) {
+  node->body()->accept(this);
+  for (auto clause : node->clauses()) clause->accept(this);
+}
+
+void TraversingVisitor::visit_CatchClause(CatchClause* node) {
+  if (node->name() != null) node->name()->accept(this);
+  if (node->type() != null) node->type()->accept(this);
+  if (node->trace() != null) node->trace()->accept(this);
+  if (node->condition() != null) node->condition()->accept(this);
+  node->body()->accept(this);
+}
+
 void TraversingVisitor::visit_Defer(Defer* node) {
   for (auto parameter : node->parameters()) {
     parameter->accept(this);
@@ -415,6 +428,34 @@ class AstPrinter : public Visitor {
       printf(" | ");
     }
     node->handler()->accept(this);
+  }
+
+  void visit_TryCatch(TryCatch* node) {
+    printf("try:");
+    node->body()->accept(this);
+    for (auto clause : node->clauses()) clause->accept(this);
+  }
+
+  void visit_CatchClause(CatchClause* node) {
+    printf("catch");
+    if (node->name() != null) {
+      printf(" ");
+      node->name()->accept(this);
+    }
+    if (node->type() != null) {
+      printf("/");
+      node->type()->accept(this);
+    }
+    if (node->trace() != null) {
+      printf(" ");
+      node->trace()->accept(this);
+    }
+    if (node->condition() != null) {
+      printf(" if ");
+      node->condition()->accept(this);
+    }
+    printf(":");
+    node->body()->accept(this);
   }
 
   void visit_Defer(Defer* node) {
@@ -812,6 +853,16 @@ Source::Range TryFinally::full_range() const {
     result = result.extend(handler_parameters_.last()->full_range());
   }
   result = result.extend(handler_->full_range());
+  return result;
+}
+
+Source::Range CatchClause::full_range() const {
+  return selection_range().extend(body_->full_range());
+}
+
+Source::Range TryCatch::full_range() const {
+  auto result = selection_range().extend(body_->full_range());
+  if (!clauses_.is_empty()) result = result.extend(clauses_.last()->full_range());
   return result;
 }
 

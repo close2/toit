@@ -259,6 +259,9 @@ enum Precedence {
   IN(enum_, "enum")                                                      \
   I(size)                                                                \
   I(defer)                                                               \
+  I(value)                                                               \
+  I(trace)                                                               \
+  IN(try_catch_, "try-catch_")                                           \
 
 
 class Token {

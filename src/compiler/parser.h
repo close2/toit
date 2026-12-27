@@ -553,7 +553,8 @@ class Parser {
   ast::Expression* parse_if();
   ast::Expression* parse_while();
   ast::Expression* parse_for();
-  ast::Expression* parse_try_finally();
+  ast::Expression* parse_try();
+  ast::CatchClause* parse_catch_clause();
   bool at_defer();
   ast::Expression* parse_defer();
 

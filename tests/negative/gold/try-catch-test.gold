@@ -1,0 +1,28 @@
+tests/negative/try-catch-test.toit:11:17: error: Missing 'catch' or 'finally' block
+    print "body"
+                ^
+tests/negative/try-catch-test.toit:19:3: error: This clause is never used, as the previous one catches everything
+  catch f/string:
+  ^~~~~
+tests/negative/try-catch-test.toit:30:11: error: Type 'none' is only allowed as return type
+  catch e/none:
+          ^~~~
+tests/negative/try-catch-test.toit:35:11: error: Unresolved type: 'Unknown'
+  catch e/Unknown:
+          ^~~~~~~
+tests/negative/try-catch-test.toit:43:9: error: Unresolved identifier: 'e'
+  print e
+        ^
+tests/negative/try-catch-test.toit:26:7: error: Class 'A' does not have any method 'bar'
+    e.bar
+      ^~~
+tests/negative/try-catch-test.toit:50:11: error: Local 'x' must be initialized before first use
+    print x
+          ^
+tests/negative/try-catch-test.toit:51:9: error: Local 'x' must be initialized before first use
+  print x
+        ^
+tests/negative/try-catch-test.toit:55:1: error: Method doesn't return a value on all paths
+missing-return -> int:
+^~~~~~~~~~~~~~
+Compilation failed
