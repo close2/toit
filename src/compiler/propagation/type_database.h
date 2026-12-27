@@ -54,6 +54,9 @@ class TypeDatabase {
   bool does_not_return(int position) const;
   bool always_throws(int position) const;
   bool never_throws(int position) const;
+  // The receiver of a virtual call. Not valid if the type isn't known.
+  const TypeSet receiver(int position) const;
+  int words_per_type() const { return words_per_type_; }
 
   // Helpers for type checking interpreter variant.
   void check_top(uint8* bcp, Object* top) const;
@@ -71,6 +74,7 @@ class TypeDatabase {
   std::unordered_map<int, TypeStack*> input_;
   std::unordered_map<int, TypeSet> output_;
   std::unordered_map<int, TypeSet> returns_;
+  std::unordered_map<int, TypeSet> receivers_;  // By the position after the call.
 
   // Compiler callers delete databases after use. The optional type-checking
   // interpreter retains them in this process-lifetime cache instead.
@@ -84,6 +88,7 @@ class TypeDatabase {
   void add_method(Method method);
   void add_argument(Method method, int n, const TypeSet type);
   void add_input(int position, int n, int size, const TypeSet type);
+  void add_receiver(int position, const TypeSet type);
   void add_output(int position, const TypeSet type);
 
   TypeSet copy_type(const TypeSet type);
@@ -109,12 +114,20 @@ class TypeOracle {
   bool always_throws(ir::Typecheck* check) const;
   bool never_throws(ir::Typecheck* check) const;
 
+  bool has_types() const { return types_ != null; }
+  /// The classes of all objects that can be the receiver of the [call].
+  /// Empty if they aren't known.
+  std::vector<ir::Class*> receiver_classes(ir::CallVirtual* call) const;
+
  private:
   SourceMapper* const source_mapper_;
   TypeDatabase* types_ = null;
 
   std::vector<ir::Node*> nodes_;
   std::unordered_map<ir::Node*, ir::Node*> map_;
+
+  List<ir::Class*> seeded_classes_;
+  std::unordered_map<int, ir::Class*> classes_by_id_;
 
   void add(ir::Node* node);
   ir::Node* lookup(ir::Node* node) const;

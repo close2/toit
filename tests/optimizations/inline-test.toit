@@ -87,15 +87,17 @@ SOURCE ::= """
     limited-size-1 c
     limited-size-2 c
     not-inlined-monitor M
-    nullable a
-    after-call a
-    after-compound a
-    after-null-method a
-    after-if a
-    after-return a
-    after-throw a
-    after-assignment a
-    in-loop a
+    // The parameters can really be null. Otherwise the compiler knows it from the types.
+    [a, null].do: | x/A? |
+      catch: nullable x
+      catch: after-call x
+      catch: after-compound x
+      catch: after-null-method x
+      after-if x
+      after-return x
+      catch: after-throw x
+      catch: after-assignment x
+      in-loop x
   """
 
 main args:

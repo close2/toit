@@ -62,6 +62,7 @@ static Opcode opcode_for(Selector<CallShape> selector) {
 Expression* optimize_virtual_call(CallVirtual* node,
                                   Class* holder,
                                   Method* method,
+                                  Method* propagated_target,
                                   List<Type> literal_types,
                                   UnorderedSet<Symbol>& field_names,
                                   UnorderedMap<Class*, QueryableClass>& direct_queryables) {
@@ -72,7 +73,9 @@ Expression* optimize_virtual_call(CallVirtual* node,
   Selector<CallShape> selector(node->target()->selector(), node->shape());
   Opcode opcode = opcode_for(selector);
 
-  if (is_This(receiver, holder, method)) {
+  if (propagated_target != null) {
+    direct_method = propagated_target;
+  } else if (is_This(receiver, holder, method)) {
     // For simplicity, don't optimize mixins. There are some cases where we could
     // change a virtual call to a static one, but it requires more work.
     if (holder->is_mixin()) return node;
@@ -136,13 +139,15 @@ Expression* optimize_virtual_call(CallVirtual* node,
     }
   }
 
-  if (opcode != INVOKE_VIRTUAL) {
+  // The fast paths of the INVOKE_X opcodes are only for core classes. The virtual machine
+  //   compares with null before it calls `==`.
+  bool is_user_operator = opcode != INVOKE_EQ && !direct_method->holder()->is_runtime_class();
+  if (opcode != INVOKE_VIRTUAL && !is_user_operator) {
     // We don't want to change any of the really efficient INVOKE_X opcodes even if
     // we know the target. These bytecodes are optimized for numbers/arrays and shortcut
     // lots of bytecodes.
-    // TODO(florian): change to a static call when the receiver isn't one of
-    //    the optimized types. In that case make sure to special case
-    //    `INVOKE_EQ`: the virtual machine does a null-check on the RHS before
+    // TODO(florian): change `INVOKE_EQ` to a static call when the receiver isn't one of
+    //    the optimized types. The virtual machine does a null-check on the RHS before
     //    calling the virtual method.
     //    See https://github.com/toitlang/toit/blob/e4f55512efd2880c5ab68960ae4c0a21a69ab349/src/compiler/optimizations/virtual_call.cc#L82
     //    for how to treat the `INVOKE_EQ`.

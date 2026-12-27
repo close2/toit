@@ -245,6 +245,11 @@ bool TypeDatabase::never_throws(int position) const {
   return !type.contains_false(program_);
 }
 
+const TypeSet TypeDatabase::receiver(int position) const {
+  auto probe = receivers_.find(position);
+  return probe == receivers_.end() ? TypeSet::invalid() : probe->second;
+}
+
 std::string TypeDatabase::as_json() const {
   std::stringstream out;
   out << "[\n";
@@ -331,6 +336,11 @@ void TypeDatabase::add_input(int position, int n, int size, const TypeSet type) 
   stack->set(n, type);
 }
 
+void TypeDatabase::add_receiver(int position, const TypeSet type) {
+  uint8 opcode = *(program_->bcp_from_absolute_bci(position));
+  receivers_.emplace(position + opcode_length[opcode], copy_type(type));
+}
+
 void TypeDatabase::add_output(int position, const TypeSet type) {
   ASSERT(output_.find(position) == output_.end());
   TypeSet copy = copy_type(type);
@@ -385,6 +395,7 @@ void TypeOracle::seed(ir::Program* program) {
   ASSERT(types_ == null);
   TypeOraclePopulator populator(this);
   program->accept(&populator);
+  seeded_classes_ = program->classes();
 }
 
 void TypeOracle::finalize(ir::Program* program, TypeDatabase* types) {
@@ -392,6 +403,15 @@ void TypeOracle::finalize(ir::Program* program, TypeDatabase* types) {
   TypeOraclePopulator populator(this);
   program->accept(&populator);
   ASSERT(nodes_.size() == map_.size());
+
+  // The types use the ids of the program that was seeded.
+  auto classes = program->classes();
+  ASSERT(classes.length() == seeded_classes_.length());
+  for (int i = 0; i < classes.length(); i++) {
+    auto seeded = seeded_classes_[i];
+    ASSERT(seeded->range() == classes[i]->range());
+    classes_by_id_[seeded->id()] = classes[i];
+  }
 }
 
 void TypeOracle::add(ir::Node* node) {
@@ -455,6 +475,23 @@ bool TypeOracle::never_throws(ir::Typecheck* check) const {
   if (!probe) return false;
   int position = source_mapper_->position_for_expression(probe->as_Typecheck());
   return types_->never_throws(position);
+}
+
+std::vector<ir::Class*> TypeOracle::receiver_classes(ir::CallVirtual* call) const {
+  std::vector<ir::Class*> result;
+  auto probe = lookup(call);
+  if (!probe) return result;
+  int position = source_mapper_->position_for_expression(probe->as_CallVirtual());
+  if (position < 0) return result;
+  TypeSet type = types_->receiver(position);
+  if (!type.is_valid() || type.is_block()) return result;
+  TypeSet::Iterator it(type, types_->words_per_type());
+  while (it.has_next()) {
+    auto klass = classes_by_id_.find(it.next());
+    if (klass == classes_by_id_.end()) return std::vector<ir::Class*>();
+    result.push_back(klass->second);
+  }
+  return result;
 }
 
 } // namespace toit::compiler

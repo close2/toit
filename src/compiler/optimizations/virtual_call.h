@@ -26,9 +26,12 @@ class QueryableClass;
 
 /// Transforms virtual calls into static calls (when possible).
 /// Transforms virtual getters/setters into field accesses (when possible).
+/// If the propagated types show that the call always has the same target, then this is
+///   the [propagated_target].
 ir::Expression* optimize_virtual_call(ir::CallVirtual* call,
                                       ir::Class* holder,
                                       ir::Method* method,
+                                      ir::Method* propagated_target,
                                       List<ir::Type> literal_types,
                                       UnorderedSet<Symbol>& field_names,
                                       UnorderedMap<ir::Class*, QueryableClass>& queryables);

@@ -84,6 +84,7 @@ class OptimizationVisitor : public ReplacingVisitor {
                       int optimization_level,
                       List<ir::Type> literal_types,
                       UnorderedMap<Class*, QueryableClass> queryables,
+                      UnorderedMap<Class*, QueryableClass> all_methods,
                       UnorderedSet<Symbol> field_names,
                       UnorderedSet<Symbol> null_selectors)
       : oracle_(oracle)
@@ -91,6 +92,7 @@ class OptimizationVisitor : public ReplacingVisitor {
       , method_(null)
       , literal_types_(literal_types)
       , queryables_(std::move(queryables))
+      , all_methods_(std::move(all_methods))
       , field_names_(std::move(field_names))
       , null_selectors_(std::move(null_selectors))
       // Keep the stack traces complete, unless we should optimize as much as possible.
@@ -150,12 +152,45 @@ class OptimizationVisitor : public ReplacingVisitor {
   Method* method_;
   List<ir::Type> literal_types_;
   UnorderedMap<Class*, QueryableClass> queryables_;
+  // Contrary to the [queryables_], this one still has the overridden methods. It is only
+  //   filled if there are propagated types.
+  UnorderedMap<Class*, QueryableClass> all_methods_;
   UnorderedSet<Symbol> field_names_;
   UnorderedSet<Symbol> null_selectors_;
   CallInliner inliner_;
 
+  /// The method that is called by the [node], if it is the same one for all receivers that
+  ///   can reach the call. Otherwise null.
+  Method* propagated_target(CallVirtual* node) {
+    if (oracle_ == null || !oracle_->has_types()) return null;
+    Selector<CallShape> selector(node->target()->selector(), node->shape());
+    auto receiver = node->receiver();
+    bool is_non_null = receiver->is_ReferenceLocal() && receiver->as_ReferenceLocal()->is_non_null();
+    Method* target = null;
+    for (auto klass : oracle_->receiver_classes(node)) {
+      // The propagated types don't know about null checks.
+      if (is_non_null && klass->name() == Symbols::Null_ && klass->is_runtime_class()) continue;
+      auto probe = all_methods_.find(klass);
+      if (probe == all_methods_.end()) return null;
+      auto method = probe->second.lookup(selector);
+      // The call throws for this class.
+      if (method == null) return null;
+      if (target != null && method != target) return null;
+      target = method;
+    }
+    // Shouldn't happen, but it would be wrong to call such a method.
+    if (target != null && (target->is_dead() || target->is_abstract())) return null;
+    return target;
+  }
+
   Expression* optimize_call(CallVirtual* node) {
-    auto result = optimize_virtual_call(node, holder_, method_, literal_types_, field_names_, queryables_);
+    auto result = optimize_virtual_call(node,
+                                        holder_,
+                                        method_,
+                                        propagated_target(node),
+                                        literal_types_,
+                                        field_names_,
+                                        queryables_);
     if (!result->is_CallStatic()) return result;
     return inliner_.inline_static(result->as_CallStatic());
   }
@@ -173,6 +208,9 @@ void optimize(Program* program, TypeOracle* oracle, int optimization_level) {
   // We construct the direct_queryables from the original "full" queryable set,
   // and then remove methods that are overwritten.
   auto direct_queryables = build_queryables_from_plain_shapes(classes, include_abstracts=false);
+
+  UnorderedMap<Class*, QueryableClass> all_methods;
+  if (oracle != null && oracle->has_types()) all_methods = direct_queryables;
 
   UnorderedSet<Symbol> field_names;
 
@@ -210,6 +248,7 @@ void optimize(Program* program, TypeOracle* oracle, int optimization_level) {
                               optimization_level,
                               program->literal_types(),
                               std::move(direct_queryables),
+                              std::move(all_methods),
                               std::move(field_names),
                               std::move(null_selectors));
 

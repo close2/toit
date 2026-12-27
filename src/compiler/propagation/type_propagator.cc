@@ -390,6 +390,8 @@ void TypePropagator::propagate(TypeDatabase* types) {
     for (unsigned i = 0; i < variables.size(); i++) {
       types->add_input(position, i, variables.size(), variables[i]->type());
     }
+    // Static calls can be without arguments.
+    if (!variables.empty()) types->add_receiver(position, variables[0]->type());
   });
 
   // Group the methods and blocks based on the bytecode position, so
