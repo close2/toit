@@ -407,7 +407,7 @@ class DefiniteChecker : public Visitor {
     for (size_t i = assigned_start; i < assigned_.size(); i++) {
       state_.mark_partially_defined(assigned_[i]);
     }
-    visit(node->try_catch_matcher());
+    if (node->try_catch_matcher() != null) visit(node->try_catch_matcher());
     visit(dispatch->yes());
     state_.merge(body_state);
   }

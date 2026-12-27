@@ -1060,6 +1060,11 @@ Declaration* Parser::parse_declaration(bool is_abstract, Source::Range abstract_
       }
     }
   }
+  if (body != null) {
+    bool is_constructor = name->is_Dot() ||
+        (name->is_Identifier() && name->as_Identifier()->data() == Symbols::constructor);
+    body = parse_clauses_of_method(body, is_constructor);
+  }
   end_multiline_construct(IndentationStack::DECLARATION, true);
   return NEW_NODE(zone_new<Method>(name, return_type, is_setter, is_static, is_abstract, parameters, body, modifier_range),
                   declaration_range);
@@ -1369,7 +1374,9 @@ Expression* Parser::parse_expression(bool allow_colon) {
   } else if (current_token() == Token::PRIMITIVE) {
     return parse_call(allow_colon);
   } else {
-    return parse_conditional(allow_colon);
+    auto result = parse_conditional(allow_colon);
+    if (allow_colon && !at_newline() && at_catch_clause(0)) return parse_catch_fallback(result);
+    return result;
   }
 }
 
@@ -1552,6 +1559,9 @@ Expression* Parser::parse_call(bool allow_colon) {
   int arguments_indentation = -1;
   while (true) {
     if (is_call_delimiter(current_token(), allow_colon)) {
+      break;
+    } else if (allow_colon && !at_newline() && at_catch_clause(0)) {
+      // The fallback of an expression: `foo x catch: 0`.
       break;
     } else if (at_newline()) {
       if (arguments_indentation == -1) arguments_indentation = current_indentation();
@@ -1785,19 +1795,76 @@ Expression* Parser::parse_for() {
 Expression* Parser::parse_try() {
   ASSERT(current_token() == Token::TRY);
   auto range = current_range();
-  auto error_range = range;
   start_multiline_construct(IndentationStack::TRY);
   consume();
   bool encountered_error = false;
   if (current_token() == Token::COLON) {
     consume();
   } else {
-    report_error(Source::Range(error_range.to(), error_range.to()), "Missing colon after 'try'");
+    report_error(Source::Range(range.to(), range.to()), "Missing colon after 'try'");
 
     encountered_error = true;
   }
-  error_range = current_range();
   Sequence* body = parse_sequence();
+  return parse_try_clauses(body, range, !encountered_error);
+}
+
+/// Whether there is a `catch` clause at the given token.
+///
+/// The word `catch` isn't reserved. Methods with that name have named or block parameters, or
+/// a return type.
+bool Parser::at_catch_clause(int offset) {
+  auto& first = peek_state(offset);
+  if (first.token != Token::IDENTIFIER || first.scanner_state.data != Symbols::catch_) return false;
+  auto next = peek_state(++offset).token;
+  if (next == Token::IDENTIFIER) {
+    next = peek_state(++offset).token;
+    if (next == Token::DIV) {
+      next = peek_state(++offset).token;
+      while (next == Token::IDENTIFIER || next == Token::PERIOD || next == Token::CONDITIONAL) {
+        next = peek_state(++offset).token;
+      }
+    } else if (next == Token::IDENTIFIER) {
+      next = peek_state(++offset).token;
+    }
+  }
+  return next == Token::COLON || next == Token::IF;
+}
+
+/// Parses the clauses after the body of a method.
+///
+/// ```
+/// foo x:
+///   BODY
+/// catch e:
+///   HANDLER
+/// finally:
+///   CLEANUP
+/// ```
+Sequence* Parser::parse_clauses_of_method(Sequence* body, bool is_constructor) {
+  if (current_token() != Token::DEDENT) return body;
+  if (indentation_stack_.top_indentation() != current_indentation()) return body;
+  if (!at_catch_clause(1) && peek_token() != Token::FINALLY) return body;
+  auto range = peek_range();
+  if (is_constructor) report_error(range, "Constructors can't have 'catch' or 'finally' clauses");
+  start_multiline_construct(IndentationStack::TRY, indentation_stack_.top_indentation());
+  auto statement = parse_try_clauses(body, range, true);
+  return NEW_NODE(zone_new<Sequence>(ListBuilder<Expression*>::build(statement)), body->selection_range());
+}
+
+/// Parses the fallback of `EXPRESSION catch e: FALLBACK`.
+Expression* Parser::parse_catch_fallback(Expression* expression) {
+  auto range = current_range();
+  start_multiline_construct(IndentationStack::TRY);
+  auto clause = parse_catch_clause();
+  end_multiline_construct(IndentationStack::TRY);
+  auto body = NEW_NODE(zone_new<Sequence>(ListBuilder<Expression*>::build(expression)),
+                       expression->selection_range());
+  return NEW_NODE(zone_new<TryCatch>(body, ListBuilder<CatchClause*>::build(clause), true), range);
+}
+
+/// Parses the `catch` and `finally` clauses that belong to the [body].
+Expression* Parser::parse_try_clauses(Sequence* body, Source::Range range, bool missing_is_error) {
   // Consumes the dedent, if the `try` continues with a `catch` or a `finally`.
   auto continue_after_dedent = [&]() {
     if (current_token() != Token::DEDENT) return;
@@ -1825,7 +1892,7 @@ Expression* Parser::parse_try() {
   }
   List<Parameter*> handler_parameters;
   if (current_token() == Token::FINALLY) {
-    error_range = current_range();
+    auto error_range = current_range();
     consume();
     if (current_token() == Token::COLON) {
       delimit_with(Token::COLON);
@@ -1834,7 +1901,7 @@ Expression* Parser::parse_try() {
     }
     bool has_parameters;
     handler_parameters = parse_block_parameters(&has_parameters);
-  } else if (!encountered_error) {
+  } else if (missing_is_error) {
     report_error("Missing 'catch' or 'finally' block");
   }
   Sequence* handler = parse_sequence();

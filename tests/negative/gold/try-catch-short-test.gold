@@ -1,0 +1,22 @@
+tests/negative/try-catch-short-test.toit:9:10: error: Constructors can't have 'catch' or 'finally' clauses
+    foo 1
+         ^
+tests/negative/try-catch-short-test.toit:14:10: error: Constructors can't have 'catch' or 'finally' clauses
+    foo 1
+         ^
+tests/negative/try-catch-short-test.toit:32:3: error: Missing colon for 'if' condition
+  if foo 1 catch: false:
+  ^~
+tests/negative/try-catch-short-test.toit:27:1: error: This clause is never used, as the previous one catches everything
+catch e:
+^~~~~
+tests/negative/try-catch-short-test.toit:32:19: error: Can't call result of evaluating expression
+  if foo 1 catch: false:
+                  ^~~~~
+tests/negative/try-catch-short-test.toit:34:18: error: Unresolved identifier: 'unresolved'
+  foo 1 catch e: unresolved
+                 ^~~~~~~~~~
+tests/negative/try-catch-short-test.toit:18:1: error: Method doesn't return a value on all paths
+no-return x -> int:
+^~~~~~~~~
+Compilation failed

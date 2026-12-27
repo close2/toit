@@ -2009,7 +2009,27 @@ void MethodResolver::visit_TryCatch(ast::TryCatch* node) {
   auto exception_name = new_identifier("<caught>");
   auto value_name = new_identifier("<value>");
   auto trace_name = new_identifier("<trace>");
-  auto define_index = define(index_name, null_literal());
+  // A single clause that catches everything doesn't need to know which clause matches.
+  bool is_catch_all = clauses.length() == 1 && types[0].is_any() && clauses[0]->condition() == null;
+  ir::Expression* define_index = null;
+  if (!is_catch_all) define_index = define(index_name, null_literal());
+  // For expressions: the value of the body or the clause.
+  auto result_name = new_identifier("<result>");
+  ir::Expression* define_result = null;
+  if (node->has_value()) define_result = define(result_name, null_literal());
+  // Resolves the body or the clause. If there is a value, it is stored in the result.
+  auto resolve_code = [&](ast::Sequence* code) -> ir::Expression* {
+    if (!node->has_value()) return _resolve_sequence(code, true);
+    auto value = _resolve_sequence(code, false);
+    if (value->is_block()) {
+      report_error(code, "Can't use a block as value of a 'catch' expression");
+      return value;
+    }
+    auto result_lookup = lookup(result_name);
+    auto result_local = result_lookup.entry.single()->as_Local();
+    result_local->register_mutation();
+    return _typed_assign_local(result_local, result_lookup.block_depth, value, range);
+  };
 
   auto create_parameter = [&](ast::Identifier* name) {
     auto result = zone_new<ast::Parameter>(name, null, null, false, false, false);
@@ -2020,7 +2040,8 @@ void MethodResolver::visit_TryCatch(ast::TryCatch* node) {
                                                         create_parameter(trace_name));
   bool has_implicit_it_parameter;
   bool may_mutate_final;
-  auto matcher = _create_block(node, parameters, [&]() -> ir::Expression* {
+  ir::Code* matcher = null;
+  if (!is_catch_all) matcher = _create_block(node, parameters, [&]() -> ir::Expression* {
     ListBuilder<ir::Expression*> expressions;
     for (int i = 0; i < clauses.length(); i++) {
       auto clause = clauses[i];
@@ -2062,10 +2083,10 @@ void MethodResolver::visit_TryCatch(ast::TryCatch* node) {
 
   auto body = _create_block(node, List<ast::Parameter*>(), [&]() -> ir::Expression* {
     // The value of the body isn't used.
-    return zone_new<ir::Sequence>(list_of(_resolve_sequence(node->body(), true), null_literal()), range);
+    return zone_new<ir::Sequence>(list_of(resolve_code(node->body()), null_literal()), range);
   }, has_implicit_it_parameter=false, may_mutate_final=true, Symbol::invalid());
 
-  auto call = _call_runtime(Symbols::try_catch_, list_of(matcher, body), range);
+  auto call = _call_runtime(Symbols::try_catch_, is_catch_all ? list_of(body) : list_of(matcher, body), range);
   auto define_exception = define(exception_name, call);
 
   auto exception_field = [&](Symbol name) {
@@ -2089,7 +2110,7 @@ void MethodResolver::visit_TryCatch(ast::TryCatch* node) {
     if (clause->trace() != null) {
       expressions.add(define(clause->trace(), exception_field(Symbols::trace)));
     }
-    expressions.add(_resolve_sequence(clause->body(), true));
+    expressions.add(resolve_code(clause->body()));
     ir_handlers[i] = zone_new<ir::Sequence>(expressions.build(), clause->selection_range());
     scope_ = clause_scope.outer();
   }
@@ -2104,8 +2125,13 @@ void MethodResolver::visit_TryCatch(ast::TryCatch* node) {
   auto dispatch = zone_new<ir::If>(reference(exception_name), handlers, null_literal(), range);
   auto try_catch = ir::Sequence::create_try_catch(matcher, body, define_exception, dispatch, range);
 
+  ListBuilder<ir::Expression*> expressions;
+  if (define_index != null) expressions.add(define_index);
+  if (define_result != null) expressions.add(define_result);
+  expressions.add(try_catch);
+  if (define_result != null) expressions.add(reference(result_name));
   scope_ = try_scope.outer();
-  push(zone_new<ir::Sequence>(list_of(define_index, static_cast<ir::Expression*>(try_catch)), range));
+  push(zone_new<ir::Sequence>(expressions.build(), range));
 }
 
 void MethodResolver::visit_TryFinally(ast::TryFinally* node) {

@@ -554,6 +554,10 @@ class Parser {
   ast::Expression* parse_while();
   ast::Expression* parse_for();
   ast::Expression* parse_try();
+  ast::Expression* parse_try_clauses(ast::Sequence* body, Source::Range range, bool missing_is_error);
+  ast::Sequence* parse_clauses_of_method(ast::Sequence* body, bool is_constructor);
+  ast::Expression* parse_catch_fallback(ast::Expression* expression);
+  bool at_catch_clause(int offset);
   ast::CatchClause* parse_catch_clause();
   bool at_defer();
   ast::Expression* parse_defer();

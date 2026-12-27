@@ -772,19 +772,23 @@ class CatchClause : public Expression {
 /// If there is also a `finally`, then this node is the body of a [TryFinally].
 class TryCatch : public Expression {
  public:
-  TryCatch(Sequence* body, List<CatchClause*> clauses)
+  TryCatch(Sequence* body, List<CatchClause*> clauses, bool has_value = false)
       : body_(body)
-      , clauses_(clauses) {}
+      , clauses_(clauses)
+      , has_value_(has_value) {}
   IMPLEMENTS(TryCatch)
 
   Sequence* body() const { return body_; }
   List<CatchClause*> clauses() const { return clauses_; }
+  /// Whether this is an expression, `foo x catch: 0`, instead of a statement.
+  bool has_value() const { return has_value_; }
 
   Source::Range full_range() const override;
 
  private:
   Sequence* body_;
   List<CatchClause*> clauses_;
+  bool has_value_;
 };
 
 /// A `defer` statement.
