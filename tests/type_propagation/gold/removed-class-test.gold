@@ -5,7 +5,7 @@ main tests/type_propagation/removed-class-test.toit
 
 test tests/type_propagation/removed-class-test.toit
  - argument 0: {SmallInteger_}
-  0[052] - load local, as class, pop 2 - LargeInteger_(27 - 29) // {True}
+  0[052] - load local, as class, pop 2 - LargeInteger_(28 - 30) // {True}
   2[025] - load smi 1
   3[020] - load literal x
   5[053] - invoke static create-array_ <sdk>/core/collections.toit // [{SmallInteger_}, {String_}] -> {LargeArray_|SmallArray_}
@@ -33,7 +33,7 @@ create tests/type_propagation/removed-class-test.toit
 handle tests/type_propagation/removed-class-test.toit
  - argument 0: {*}
   0[016] - load local 2
-  1[044] - is class Entry(47 - 48) // {True|False}
+  1[044] - is class Entry(48 - 49) // {True|False}
   3[083] - branch if false T11
   6[016] - load local 2
   7[053] - invoke static timeout tests/type_propagation/removed-class-test.toit // [{*}] -> {}
@@ -42,7 +42,7 @@ handle tests/type_propagation/removed-class-test.toit
 
 timeout tests/type_propagation/removed-class-test.toit
  - argument 0: {*}
-  0[052] - load local, as class, pop 2 - Entry(47 - 48) // {True|False}
+  0[052] - load local, as class, pop 2 - Entry(48 - 49) // {True|False}
   2[009] - load field local 2 // [{Entry}] -> {Null_}
   4[014] - load local 0
   5[018] - load local 4
