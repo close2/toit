@@ -65,6 +65,16 @@ interface Interface implements udp.Interface tcp.Interface:
   tcp-connect address/SocketAddress -> tcp.Socket
   tcp-listen port/int -> tcp.ServerSocket
 
+  /**
+  Calls the $lambda when this network is closed.
+
+  The network can be closed by this program (see $close), or because the network
+    itself is gone. For example, because the connection to the access point is lost, or
+    because the process that provides the network has stopped.
+
+  If this network is already closed, calls the $lambda immediately. There can be only
+    one $lambda. If it is null, removes the current one.
+  */
   on-closed lambda/Lambda? -> none
 
   close -> none
@@ -168,7 +178,12 @@ class Client extends NetworkResourceProxy implements Interface udp.MulticastInte
         --reuse-port=reuse-port
         --loopback=loopback
         --ttl=ttl
-    socket.multicast-add-membership address
+    is-member := false
+    try:
+      socket.multicast-add-membership address
+      is-member = true
+    finally:
+      if not is-member: socket.close
     return socket
 
   tcp-connect host/string port/int -> tcp.Socket:
