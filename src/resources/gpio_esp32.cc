@@ -17,7 +17,9 @@
 
 #ifdef TOIT_ESP32
 
+#include <atomic>
 #include <driver/gpio.h>
+#include <esp_private/esp_gpio_reserve.h>
 #include <hal/gpio_hal.h>
 
 #include <freertos/FreeRTOS.h>
@@ -152,13 +154,15 @@ static void reset_pin(int num) {
   // Clear all state associated with the GPIO pin.
   // NOTE: Don't use gpio_reset_pin - it will put on an internal pull-up that's
   // kept during deep sleep.
-  gpio_config_t cfg = {
-    .pin_bit_mask = 1ULL << num,
-    .mode = GPIO_MODE_DISABLE,
-    .pull_up_en = GPIO_PULLUP_DISABLE,
-    .pull_down_en = GPIO_PULLDOWN_DISABLE,
-    .intr_type = GPIO_INTR_DISABLE,
-  };
+  // Revoke ESP-IDF's GPIO reservation before reconfiguring to disabled,
+  // matching gpio_reset_pin() without enabling the internal pull-up.
+  esp_gpio_revoke(BIT64(num));
+  gpio_config_t cfg = {};
+  cfg.pin_bit_mask = 1ULL << num;
+  cfg.mode = GPIO_MODE_DISABLE;
+  cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+  cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+  cfg.intr_type = GPIO_INTR_DISABLE;
   gpio_config(&cfg);
   if (GPIO_IS_VALID_OUTPUT_GPIO(num)) gpio_set_level(static_cast<gpio_num_t>(num), 0);
 }
@@ -246,6 +250,7 @@ class GpioResourceGroup : public ResourceGroup {
 
   virtual void on_register_resource(Resource* r);
   virtual void on_unregister_resource(Resource* r);
+  static void restore_pin_isr_handler(int pin);
 
  private:
   virtual uint32_t on_event(Resource* resource, word data, uint32_t state) {
@@ -288,6 +293,47 @@ void GpioResourceGroup::on_unregister_resource(Resource* r) {
   gpio_pool_put(pin);
 }
 
+void GpioResourceGroup::restore_pin_isr_handler(int pin) {
+  bool found = false;
+  bool enable_intr = false;
+  {
+    Locker locker(EventQueueEventSource::instance()->mutex());
+    for (auto r : EventQueueEventSource::instance()->resources()) {
+      auto eq = static_cast<EventQueueResource*>(r);
+      if (eq->check_gpio(pin)) {
+        found = true;
+        enable_intr = static_cast<GpioResource*>(eq)->has_interrupt_listeners();
+        break;
+      }
+    }
+  }
+  struct RestoreCtx {
+    int pin;
+    bool found;
+    bool enable_intr;
+  } ctx{pin, found, enable_intr};
+  SystemEventSource::instance()->run([&ctx]() -> void {
+    gpio_num_t gpio = static_cast<gpio_num_t>(ctx.pin);
+    FATAL_IF_NOT_ESP_OK(gpio_intr_disable(gpio));
+    if (ctx.found) {
+      FATAL_IF_NOT_ESP_OK(gpio_set_intr_type(gpio, GPIO_INTR_ANYEDGE));
+      FATAL_IF_NOT_ESP_OK(gpio_isr_handler_add(gpio, isr_handler, reinterpret_cast<void*>(gpio)));
+      if (ctx.enable_intr) {
+        FATAL_IF_NOT_ESP_OK(gpio_intr_enable(gpio));
+      } else {
+        FATAL_IF_NOT_ESP_OK(gpio_intr_disable(gpio));
+      }
+    } else {
+      FATAL_IF_NOT_ESP_OK(gpio_set_intr_type(gpio, GPIO_INTR_DISABLE));
+      gpio_isr_handler_remove(gpio);
+    }
+  });
+}
+
+void gpio_restore_pin_isr_handler(int pin) {
+  GpioResourceGroup::restore_pin_isr_handler(pin);
+}
+
 QueueHandle_t GpioResourceGroup::queue;
 
 // A counter for interrupt-enabling requests.
@@ -300,18 +346,38 @@ QueueHandle_t GpioResourceGroup::queue;
 // might be users now that weren't subscribed when the event actually happened.
 // We pass the counter so that they can determine whether the event is actually
 // relevant to them.
-static word isr_counter = 0;
+// Processes on both cores may increment the counter at the same time. A plain increment
+// could then set it back to an older value.
+static std::atomic<word> isr_counter(0);
+
+// Whether somebody started to listen to a pin since its last event was queued.
+// A user of the pin first increments the 'isr_counter' and then sets this flag. The
+// interrupt handler clears the flag before it reads the counter. So, either the event
+// has the new counter, or the flag stays set, and the next edge is queued as well.
+static std::atomic<bool> needs_event[SOC_GPIO_PIN_COUNT];
 
 void IRAM_ATTR GpioResourceGroup::isr_handler(void* arg) {
+  word pin = unvoid_cast<word>(arg);
+  // All current users are already informed by the last event, as they only compare its
+  // timestamp with their own. Without this check, a signal that changes fast keeps the
+  // event thread so busy that no other thread can run.
+  if (!needs_event[pin].load()) return;
+  needs_event[pin].store(false);
   GpioEvent event {
-    .pin = unvoid_cast<word>(arg),
+    .pin = pin,
     // Since real timestamps are hard to get inside an interrupt handler, we use
     // the isr_counter instead. It is monotonically increasing and grows exactly when
     // we need the values to change.
-    .timestamp = isr_counter,
+    .timestamp = isr_counter.load(),
   };
-  xQueueSendToBackFromISR(queue, &event, null);
-  return;
+  BaseType_t higher_was_woken = pdFALSE;
+  if (xQueueSendToBackFromISR(queue, &event, &higher_was_woken) != pdTRUE) {
+    // The queue is full. Try again with the next edge.
+    needs_event[pin].store(true);
+  }
+  // The ISR service of the ESP-IDF doesn't switch tasks. Without this, the event
+  // thread would only run at the next tick, which is up to 10ms later.
+  if (higher_was_woken == pdTRUE) portYIELD_FROM_ISR();
 }
 
 bool GpioResource::check_gpio(word pin) {
@@ -467,6 +533,12 @@ PRIMITIVE(config) {
     }
   }
 
+  if ((resource->config_flags() & GPIO_CONFIG_OUTPUT) != 0) {
+    // Release this pin's previous output reservation in ESP-IDF so reconfiguring
+    // (or switching to input/disabled) doesn't leak or warn about self-conflict.
+    esp_gpio_revoke(BIT64(num));
+  }
+
   esp_err_t err = gpio_config(&cfg);
   if (err != ESP_OK) return Primitive::os_error(err, process);
   resource->set_config_flags(flags);
@@ -502,7 +574,9 @@ PRIMITIVE(config_interrupt) {
     }
   }
   if (err != ESP_OK) return Primitive::os_error(err, process);
-  return Smi::from((isr_counter++) & 0x3FFFFFFF);
+  word timestamp = isr_counter.fetch_add(1);
+  if (enable) needs_event[num].store(true);
+  return Smi::from(timestamp & 0x3FFFFFFF);
 }
 
 // A very low-level change of open-drain.

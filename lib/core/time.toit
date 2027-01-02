@@ -87,10 +87,10 @@ class Duration implements Comparable:
   ```
   print (Duration.parse "1h2m3s")          // >> 1h2m3s
   print (Duration.parse "1h2m3.4s")        // >> 1h2m3.4s
-  print (Duration.parse "1h2m3.4s5ms")     // >> 1h2m3.4s5ms
-  print (Duration.parse "1h2m3.4s5ms6us")  // >> 1h2m3.4s5ms6us
-  print (Duration.parse "66m")             // >> 1h6m
-  print (Duration.parse "-1h")             // >> -1h
+  print (Duration.parse "1h2m3.4s5ms")     // >> 1h2m3.405s
+  print (Duration.parse "1h2m3.4s5ms6us")  // >> 1h2m3.405006s
+  print (Duration.parse "66m")             // >> 1h6m0s
+  print (Duration.parse "-1h")             // >> -1h0m0s
   ```
   */
   static parse str/string -> Duration:
@@ -246,11 +246,11 @@ class Duration implements Comparable:
   ```
   main:
     // In this example, we assume the time is 2021-04-21 15:30:35 UTC.
-    time := Time.utc --year=2021 --month=04 --day=21 --h=17 --m=45 --s=35b
+    time := Time.utc --year=2021 --month=04 --day=21 --h=17 --m=45 --s=35
     print
       Duration.until time  // >> 2h15m0s
 
-    time = Time.utc --year=2021 --month=04 --day=21 --h=14 --m=45 --s=35b
+    time = Time.utc --year=2021 --month=04 --day=21 --h=14 --m=45 --s=35
     print
       Duration.until time  // >> -45m0s
   ```
@@ -274,8 +274,15 @@ class Duration implements Comparable:
   This function may drift. If the start of the block is delayed
     (because of imprecision, or because the system was busy), then the
     subsequent executions will never catch up with the original schedule.
+  If this duration is zero or negative, calls the block again immediately, but
+    lets other tasks run in between.
   */
   periodic [block] -> none:
+    if ns_ <= 0:
+      // There is nothing to wait for, but other tasks must be able to run.
+      while true:
+        block.call
+        yield
     while true:
       run-time := Duration.of block
       // If runtime passes period we skip to start of period.
@@ -377,11 +384,11 @@ class Duration implements Comparable:
   d_12s := Duration --s=12
 
   d_5ns == d_5ns  // => true
-  d_12s == t_5ns  // => false
+  d_12s == d_5ns  // => false
   ```
   */
-  operator == other/Duration -> bool:
-    return ns_ == other.ns_
+  operator == other -> bool:
+    return other is Duration and ns_ == other.ns_
 
   /**
   Whether this duration is less than the $other.
@@ -520,7 +527,7 @@ class Duration implements Comparable:
   t_5s := Duration --s=5
 
   print -t_5s    // >> -5s
-  print -(-t_5)  // >> 5s
+  print -(-t_5s)  // >> 5s
   ```
   */
   operator -:
@@ -958,8 +965,8 @@ class Time implements Comparable:
     return utc.stringify
 
   /** Whether this time is equal to the $other. */
-  operator == other/Time -> bool:
-    return seconds_ == other.seconds_ and ns_ == other.ns_
+  operator == other -> bool:
+    return other is Time and seconds_ == other.seconds_ and ns_ == other.ns_
 
   /** Whether this time is before the $other. */
   operator < other/Time -> bool: return (compare-to other) < 0
@@ -1065,7 +1072,7 @@ class Time implements Comparable:
     print time.to-now  // >> 3h0m0s
 
     time = Time.utc --year=2021 --month=04 --day=21 --h=18 --m=30 --s=35
-    print time.to-now  // >> --3h0m0s
+    print time.to-now  // >> -3h0m0s
   ```
   */
   to-now -> Duration:
