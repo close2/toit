@@ -3,6 +3,7 @@
 // found in the lib/LICENSE file.
 
 import monitor
+import system.trace show send-trace-message
 import ..system.services show ServiceManager_
 
 // How many tasks are alive?
@@ -128,7 +129,7 @@ interface Task:
   /**
   Cancels the task.
 
-  If the task has `finally` clauses, those are executed.
+  If the task has `finally` clauses or `defer` statements, those are executed.
   However, these must not yield, as the task won't run again. Use $critical-do to
   run code that must yield.
   */
@@ -281,20 +282,31 @@ class Task_ implements Task:
 
   evaluate_ [code] -> none:
     try:
-      evaluate-and-trace_ code
+      // The task that runs the finalizers is allowed to run out of memory. A later
+      // task runs the finalizers that are left.
+      is-finalization := identical this finalization-task_
+      evaluate-and-trace_ code --allow-out-of-memory=is-finalization
 
       // Process messages now. We do this before we determine
       // if the process is done to allow new tasks to spin
       // up as part of the processing and impact the decision.
-      evaluate-and-trace_: process-messages_
+      // If this runs out of memory in the finalization task, then the next
+      // running task processes the messages.
+      evaluate-and-trace_ --allow-out-of-memory=is-finalization: process-messages_
 
       // If no services are defined and only background tasks are
       // alive at this point, we terminate the process gracefully.
-      task-count := task-count_ - 1
-      task-background := task-background_
-      if background_: task-background--
-      if task-count == task-background and ServiceManager_.is-empty:
-        __exit__ 0
+      task-count/int := ?
+      task-background/int := ?
+      while true:
+        task-count = task-count_ - 1
+        task-background = task-background_
+        if background_: task-background--
+        if task-count != task-background or not ServiceManager_.is-empty: break
+        if not task-has-messages_: __exit__ 0
+        // The remaining messages could still start new tasks.
+        if not identical this next-running_: task-transfer-to_ next-running_ false
+        evaluate-and-trace_: process-messages_
 
       // We still have tasks left, so we need to update the counts
       // and process messages until some other running task can
@@ -302,7 +314,8 @@ class Task_ implements Task:
       task-count_ = task-count
       task-background_ = task-background
       while identical this previous-running_:
-        __yield__
+        // The system doesn't wake us up for finalizers that are already waiting.
+        if not task-has-messages_: __yield__
         evaluate-and-trace_: process-messages_
 
       // Mark this task as terminated and unlink it from the
@@ -319,40 +332,39 @@ class Task_ implements Task:
 
   If evaluating the $block causes an exception, we let
     the unwinding continue, unless it is due to
-    cancelation.
+    cancelation, or due to a lack of memory
+    and $allow-out-of-memory is true.
   */
-  evaluate-and-trace_ [block] -> none:
-    traced := false
+  evaluate-and-trace_ --allow-out-of-memory/bool=false [block] -> none:
+    // Doesn't use 'catch' for the trace: its frames would be on the stack as long as
+    // the block runs, and the stack of a new task is small.
     try:
-      catch block
-          --trace=:
-            true
-          --unwind=:
-            // The --trace block is invoked before
-            // the --unwind block, so we only get
-            // here if tracing did not cause an
-            // exception itself.
-            traced = true
-            true
+      block.call
     finally: | is-exception exception |
-      // Release any acquired timer resource. We
-      // probably do not need it going forward and
-      // it will be re-acquired on demand.
-      timer := timer_
-      if timer:
-        timer.close
-        timer_ = null
-      // Check if we need to consume any cancelation
-      // errors and try to print a helpful message
-      // if we failed to trace the exception in the
-      // first attempt.
-      if is-exception:
-        value := exception.value
-        if is-canceled_ and value == CANCELED-ERROR:
-          return
-        else if not traced:
+      is-ignored := is-exception
+          and ((is-canceled_ and identical exception.value CANCELED-ERROR)
+              or (allow-out-of-memory and identical exception.value "OUT_OF_MEMORY"))
+      try:
+        if is-exception and not is-ignored:
+          stack := exception.trace
+          if stack:
+            exception.trace = null  // Avoid reporting the same stack trace multiple times.
+            send-trace-message stack
+      finally: | is-trace-exception trace-exception |
+        // Release any acquired timer resource. We
+        // probably do not need it going forward and
+        // it will be re-acquired on demand.
+        timer := timer_
+        if timer:
+          timer.close
+          timer_ = null
+        // Consume cancelation errors and allowed out-of-memory errors.
+        if is-ignored: return
+        // Try to print a helpful message if tracing
+        // the exception caused an exception itself.
+        if is-trace-exception:
           write-on-stdout_ "Uncaught exception: " false
-          print_ value
+          print_ trace-exception.value
 
   // Suspends this task, which must be the running one, and returns when it
   // has been resumed and runs again.
@@ -361,7 +373,12 @@ class Task_ implements Task:
     while true:
       process-messages_
       // Check if we got resumed through the message processing.
-      if state_ == STATE-RUNNING: return
+      if state_ == STATE-RUNNING:
+        // The other running tasks have waited longer than this one. Without the
+        // transfer they would never run if this happens every time, for example
+        // because handling the messages takes longer than a short sleep.
+        if not identical this next-running_: task-transfer-to_ next-running_ false
+        return
       // If this task not the only task left, we unlink it from
       // the linked list of running tasks, mark it suspended and
       // transfer to the next running task.
@@ -400,11 +417,12 @@ class Task_ implements Task:
   // repeatedly when it isn't necessary.
   acquire-timer_ monitor/__Monitor__ -> Timer_:
     timer := timer_
-    if timer:
-      timer_ = null
-    else:
+    if not timer:
       timer = Timer_
+      timer_ = timer
     timer.set-target monitor
+    // Not earlier: if setting the target fails, then nobody else would release the timer.
+    timer_ = null
     return timer
 
   // Releasing a timer will make it available for reuse or close it if the
@@ -414,8 +432,9 @@ class Task_ implements Task:
     if existing:
       timer.close
     else:
-      timer.clear-target
+      // Before the call, which can fail. The task still has the timer then.
       timer_ = timer
+      timer.clear-target
 
   // Task state initialized by the VM.
   id_ := null
