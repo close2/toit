@@ -1,8 +1,12 @@
 OK
 [pkg, install]
+Warning: Ignoring empty entry 'dependencies' in '<[*WORKING-DIR*]>/package.yaml'.
+Warning: Ignoring empty entry 'environment' in '<[*WORKING-DIR*]>/package.yaml'.
 ==================
 OK
 [pkg, install, --local, dep]
+Warning: Ignoring empty entry 'dependencies' in '<[*WORKING-DIR*]>/dep/package.yaml'.
+Warning: Ignoring empty entry 'environment.sdk' in '<[*WORKING-DIR*]>/dep/package.yaml'.
 Package 'dep' installed with prefix 'dep'.
 ==================
 == package.lock
@@ -14,3 +18,5 @@ packages:
 ==================
 OK
 [pkg, install]
+Warning: Ignoring empty entry 'dependencies' in '<[*WORKING-DIR*]>/dep/package.yaml'.
+Warning: Ignoring empty entry 'environment.sdk' in '<[*WORKING-DIR*]>/dep/package.yaml'.

@@ -234,10 +234,13 @@ abstract class Specification:
 
   static FILE-NAME ::= "package.yaml"
 
+  static warned-ui_/cli.Ui? := null
+  static warned-empty-entries_/Set := {}
+
   constructor --path/string --ui/cli.Ui --validate/bool=true:
     if not fs.is-absolute path: ui.abort "Invalid path '$path'."
     bytes := file.read-contents path
-    contents_ = parse_ bytes --ui=ui
+    contents_ = parse_ bytes --path=(fs.clean path) --ui=ui
     ui_ = ui
     if validate: validate_
 
@@ -251,7 +254,17 @@ abstract class Specification:
     ui_ = ui
     if validate: validate_
 
-  static parse_ bytes/ByteArray --ui/cli.Ui -> Map?:
+  static warn-empty-entry_ key/string --path/string? --ui/cli.Ui -> none:
+    if ui != warned-ui_:
+      warned-ui_ = ui
+      warned-empty-entries_.clear
+    source := path or FILE-NAME
+    warning-key := "$source:$key"
+    if not warned-empty-entries_.contains warning-key:
+      warned-empty-entries_.add warning-key
+      ui.emit --warning "Ignoring empty entry '$key' in '$source'."
+
+  static parse_ bytes/ByteArray --path/string?=null --ui/cli.Ui -> Map?:
     decoded := yaml.decode bytes --if-error=: | error/string |
       ui.abort "Invalid specification file content: $error."
     if decoded == null:
@@ -266,10 +279,16 @@ abstract class Specification:
     if decoded is not Map:
       ui.abort "Invalid specification file content: not a map."
     // Treat entries without a value, like 'dependencies:', as if they were missing.
-    (decoded as Map).filter --in-place: | _ value | value != null
+    (decoded as Map).filter --in-place: | key value |
+      if value == null:
+        warn-empty-entry_ "$key" --path=path --ui=ui
+      value != null
     environment-entry := decoded.get ENVIRONMENT-KEY_
     if environment-entry is Map:
-      environment-entry.filter --in-place: | _ value | value != null
+      environment-entry.filter --in-place: | key value |
+        if value == null:
+          warn-empty-entry_ "$ENVIRONMENT-KEY_.$key" --path=path --ui=ui
+        value != null
     return decoded
 
   // The absolute path to the directory holding the package.yaml file.
