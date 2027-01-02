@@ -122,7 +122,14 @@ class UdpSocketResource : public WindowsResource {
                                      read_peer_address_.as_socket_address(),
                                      read_peer_address_.size_pointer(),
                                      read_overlapped_.get(), NULL);
-    return read_overlapped_.issued(receive_result == 0, WSAGetLastError());
+    needs_read_request_ = !read_overlapped_.issued(receive_result == 0, WSAGetLastError());
+    return !needs_read_request_;
+  }
+
+  // Tries again if the last read request couldn't be issued. Otherwise nobody
+  // would wait for the next datagram.
+  bool ensure_read_request() {
+    return !needs_read_request_ || issue_read_request();
   }
 
   bool receive_read_response() {
@@ -141,6 +148,11 @@ class UdpSocketResource : public WindowsResource {
     write_ready_ = false;
 
     write_buffer_.buf = static_cast<char*>(malloc(length));
+    if (write_buffer_.buf == null) {
+      write_ready_ = true;
+      SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+      return false;
+    }
     memcpy(write_buffer_.buf, buffer, length);
     write_buffer_.len = length;
 
@@ -156,6 +168,8 @@ class UdpSocketResource : public WindowsResource {
     }
 
     if (!write_overlapped_.issued(send_result == 0, WSAGetLastError())) {
+      // Nothing was started, so no event will tell us that we can write again.
+      write_ready_ = true;
       return false;
     }
 
@@ -171,6 +185,7 @@ class UdpSocketResource : public WindowsResource {
   DWORD read_count_ = 0;
   ToitSocketAddress read_peer_address_;
   bool read_ready_ = false;
+  bool needs_read_request_ = false;
 
   WSABUF write_buffer_{};
   WindowsOverlapped write_overlapped_;
@@ -361,7 +376,10 @@ PRIMITIVE(receive) {
   ARGS(ByteArray, proxy, UdpSocketResource, udp_resource, Object, output);
   USE(proxy);
 
-  if (!udp_resource->ready_for_read()) return Smi::from(-1);
+  if (!udp_resource->ready_for_read()) {
+    if (!udp_resource->ensure_read_request()) WINDOWS_ERROR;
+    return Smi::from(-1);
+  }
 
   // TODO: Support IPv6.
   ByteArray* address = null;
@@ -374,8 +392,10 @@ PRIMITIVE(receive) {
     DWORD error = WSAGetLastError();
     // If the socket received an ICMP unreachable (WSAECONNRESET), treat it as
     // "no data" and re-issue the read request. This matches Linux behavior.
+    // Always ask for the next datagram: the socket is still usable after an error.
+    bool issued = udp_resource->issue_read_request();
     if (error == WSAECONNRESET) {
-      if (!udp_resource->issue_read_request()) WINDOWS_ERROR;
+      if (!issued) WINDOWS_ERROR;
       return Smi::from(-1);
     }
     return windows_error(process, error);
@@ -386,8 +406,7 @@ PRIMITIVE(receive) {
 
   memcpy(ByteArray::Bytes(array).address(), udp_resource->read_buffer(), udp_resource->read_count());
 
-  if (!udp_resource->issue_read_request()) WINDOWS_ERROR;
-
+  Object* result = array;
   if (is_array(output)) {
     Array* out = Array::cast(output);
     if (out->length() != 3) FAIL(INVALID_ARGUMENT);
@@ -396,10 +415,16 @@ PRIMITIVE(receive) {
     memcpy(ByteArray::Bytes(address).address(), read_peer_address.address(), read_peer_address.address_length());
     out->at_put(1, address);
     out->at_put(2, Smi::from(read_peer_address.port()));
-    return out;
+    result = out;
   }
 
-  return array;
+  // The next datagram replaces the data and the address of this one. It may
+  // already have arrived, so everything must be copied before we ask for it.
+  // The current one is valid even if that fails. The next call tries again and
+  // reports the error.
+  udp_resource->issue_read_request();
+
+  return result;
 }
 
 static Object* get_address_or_error(SOCKET socket, Process* process) {
