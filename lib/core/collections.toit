@@ -1151,13 +1151,13 @@ Byte arrays can be created using the $ByteArray constructors, or by using the
 ```
 bytes := #[1, 2, 3]
 bytes[0] = 22
-print bytes  // => [22, 2, 3]
+print bytes  // >> #[0x16, 0x02, 0x03]
 
 bytes += #[4, 5]
-print bytes  // => [22, 2, 3, 4, 5]
+print bytes  // >> #[0x16, 0x02, 0x03, 0x04, 0x05]
 
-bytes := ByteArray 4: it
-print bytes  // => [0, 1, 2, 3]
+bytes = ByteArray 4: it
+print bytes  // >> #[0x00, 0x01, 0x02, 0x03]
 ```
 */
 interface ByteArray extends io.Data:
@@ -2210,9 +2210,6 @@ abstract class HashedInsertionOrderedCollection_:
   compare_ key key-or-probe:
     return key == key-or-probe
 
-  hash-code_ key:
-    return key.hash-code
-
   /** The number of elements in this instance. */
   size -> int:
     return size_
@@ -2310,6 +2307,11 @@ abstract class HashedInsertionOrderedCollection_:
     enough := 1 + entries + (entries >> 3)  // entries * 1.125.
     return 1 << (64 - enough.count-leading-zeros)
 
+  /// Collections with at most this many entries (including deleted ones) don't
+  ///   get an index.  It would take a third of the memory of a small collection,
+  ///   and creating it takes longer than comparing a few keys.
+  static MAX-SIZE-WITHOUT-INDEX_ ::= 4
+
   /// We store this much of the hash code in each slot.
   static HASH-MASK_ ::= 0xfff
   static HASH-SHIFT_ ::= 12
@@ -2329,11 +2331,11 @@ abstract class HashedInsertionOrderedCollection_:
     append-position := null  // Use null/non-null to avoid calling block twice.
 
     // TODO(erik): Multiply by a large prime to mix up bad hash codes, e.g.
-    //               (0x1351d * (hash-code_ key)) & 0x3fffffff
+    //               (0x1351d * key.hash-code) & 0x3fffffff
     //             that doesn't allocate large integers.
     // Call this early so we can't get away with single-entry sets/maps
     // that have incompatible keys.
-    hash := hash-code_ key
+    hash := key.hash-code
 
     if not index_:
       if size_ == 0:
@@ -2344,20 +2346,24 @@ abstract class HashedInsertionOrderedCollection_:
           // $became-empty_.
           if backing_ is List_: backing_.truncate_ 0
           else: backing_ = List
-        not-found.call  // May not return.
-        return APPEND_
-      else if size_ != 1:
-        // Map built by deserializer, has no index.
-        rebuild_ size
       else:
-        k := backing_[0]
-        if k is not Tombstone_:
-          if compare_ key k:
-            return 0
-          append-position = not-found.call
-          rebuild_ 1
+        step := this is Map ? Map.STEP_ : Set.STEP_
+        backing-size := backing_.size
+        if backing-size > MAX-SIZE-WITHOUT-INDEX_ * step:
+          // A collection that was built by the deserializer, which doesn't create an index.
+          rebuild_ size_
         else:
-          rebuild_ 1
+          for i := 0; i < backing-size; i += step:
+            k := backing_[i]
+            // Compare the hash codes first. The keys may have different types, and
+            // their equality operators might not expect that.
+            if k is not Tombstone_ and hash == k.hash-code and compare_ key k: return i
+      if not index_:
+        append-position = not-found.call  // May not return.
+        // The block can change the collection, so look at it again.
+        if not index_:
+          if backing_.size <= MAX-SIZE-WITHOUT-INDEX_ * (this is Map ? Map.STEP_ : Set.STEP_): return APPEND_
+          rebuild_ size_
 
     return find-body_ key hash append-position not-found
       (: rebuild_ it)
@@ -2401,7 +2407,9 @@ abstract class HashedInsertionOrderedCollection_:
             // Found free slot.
             if not append-position: append-position = not-found.call  // May not return.
             // State NOT-FOUND.
-            if index-spaces-left_ == 0:
+            // The cleanup of a weak map can run during the call to not-found, and set
+            // this to 0. The new entry then makes it negative.
+            if index-spaces-left_ <= 0:
               // State REBUILD.
               rebuild.call old-size
               // Go to state START.
@@ -2462,6 +2470,11 @@ abstract class HashedInsertionOrderedCollection_:
       // No deleted entries.
       rebuild_ old-size step --minimum=(index-size * 2) --rebuild-backing=false --from-backing=false
       return
+    deleted := backing_.size / step - size_
+    if deleted > size_ + 4:
+      // The cleanup of a weak map leaves the deleted positions in the backing.
+      shrink-if-needed_ deleted step
+      return
     // Deleted entries take up slots in the index.  Rebuilding it from the
     // backing frees them.  Keep the size if the remaining entries leave a
     // third of the index free, so that the next rebuild is far away.
@@ -2478,7 +2491,7 @@ abstract class HashedInsertionOrderedCollection_:
   shrink-if-needed_ deleted/int step/int -> none:
     if size_ == 0:
       became-empty_
-    else if deleted > size_ + 4 or (index-spaces-left_ == 0 and deleted >= size_):
+    else if deleted > size_ + 4 or (index_ and index-spaces-left_ == 0 and deleted >= size_):
       // Squeeze out the deleted positions.  We also do this when the index is
       // full and at least half of the backing is deleted positions, because
       // then the next new key would have to rebuild the index anyway.
@@ -2555,7 +2568,7 @@ abstract class HashedInsertionOrderedCollection_:
         if key is not Tombstone_:
           // There is always room, unless the collection is corrupt.
           if index-spaces-left_ == 0: throw "COLLECTION_CORRUPT"
-          hash := hash-code_ key
+          hash := key.hash-code
           slot := hash & index-mask
           slot-step := 1
           while index[slot] != 0:
@@ -2720,7 +2733,7 @@ class Set extends HashedInsertionOrderedCollection_ implements Collection:
         i = skip-backwards_ element i -STEP_
 
   /** See $Collection.==. */
-  operator == other/Set -> bool:
+  operator == other -> bool:
     if other is not Set: return false
     // TODO(florian): we want to be more precise and check for exact class-match?
     if other.size != size: return false
@@ -2874,9 +2887,6 @@ A set that uses object identity instead of the == operator to test equality
 */
 class IdentitySet extends Set:
 
-  hash-code_ key:
-    return key.hash-code
-
   compare_ key key-or-probe:
     return identical key key-or-probe
 
@@ -2912,8 +2922,9 @@ class Map extends HashedInsertionOrderedCollection_:
   constructor.weak:
     super
     add-gc-processing_ this::
+      // The map might have been emptied since the garbage collection.
       backing := backing_
-      length := backing.size
+      length := backing ? backing.size : 0
       for position := 0; position < length; position += 2:
         key := backing[position]
         value := backing[position + 1]
@@ -2921,6 +2932,12 @@ class Map extends HashedInsertionOrderedCollection_:
         backing[position] = SMALL-TOMBSTONE_
         backing[position + 1] = SMALL-TOMBSTONE_
         size_--
+      // Don't squeeze out the deleted positions here, and don't release the
+      // backing of a map that is empty now: another task might be iterating
+      // over the map, or adding a key.  $grow-index_ does it when the index is
+      // full.  Keys that are added again reuse their slots in the index, so
+      // it might never get full by itself.  Treat it as full instead.
+      if (length >> 1) - size_ > size_ + 4: index-spaces-left_ = 0
 
   /**
   Constructs a Map with a given $size.
@@ -3399,9 +3416,6 @@ A map that uses object identity instead of the == operator to test equality
   identity hash code operation on arbitrary classes in Toit.
 */
 class IdentityMap extends Map:
-
-  hash-code_ key:
-    return key.hash-code
 
   compare_ key key-or-probe:
     return identical key key-or-probe

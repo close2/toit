@@ -38,7 +38,7 @@ main:
   channel := rmt.Out 18 --resolution=1_000_000
   pulse := rmt.Signals 2
   pulse.set 0 --level=1 --period=50  // In ticks of the specified resolution.
-  pulse.set 1 --level=1 --period=50
+  pulse.set 1 --level=0 --period=50
   channel.write pulse --done-level=0
   channel.close
 ```
@@ -754,6 +754,7 @@ abstract class Channel_:
     corresponding resources are released.
   */
   reset -> none:
+    if not resource_: throw "CLOSED"
     critical-do --no-respect-deadline:
       rmt-disable_ resource_
       rmt-enable_ resource_
@@ -772,9 +773,11 @@ abstract class Channel_:
   apply-carrier frequency-hz/int --duty-factor/float --active-low/bool=false --always-on/bool=false -> none:
     if frequency-hz <= 0: throw "INVALID_ARGUMENT"
     if not 0.0 <= duty-factor <= 1.0: throw "INVALID_ARGUMENT"
+    if not resource_: throw "CLOSED"
     rmt-apply-carrier_ resource_ frequency-hz duty-factor active-low always-on
 
   disable-carrier -> none:
+    if not resource_: throw "CLOSED"
     rmt-apply-carrier_ resource_ 0 0.0 false false
 
 /**
@@ -878,14 +881,17 @@ class In extends Channel_:
   start-reading --min-ns/int=0 --max-ns/int --max-signal-count/int?=null -> none:
     hw-signals := memory-blocks_ * BYTES-PER-MEMORY-BLOCK / Signals.BYTES-PER-SIGNAL
     if not max-signal-count: max-signal-count = hw-signals
+    if not resource_: throw "CLOSED"
     if is-reading_: throw "INVALID_STATE"
     if not 0 <= max-signal-count <= hw-signals: throw "INVALID_ARGUMENT"
     if not 0 <= min-ns <= max-ns: throw "INVALID_ARGUMENT"
 
-    is-reading_ = true
     state_.clear-state READ-STATE_
     max-bytes := max-signal-count * 2
     rmt-start-receive_ resource_ min-ns max-ns max-bytes
+    // The call above throws if there isn't enough memory for the buffer or if the
+    // hardware doesn't support the durations. The channel isn't reading then.
+    is-reading_ = true
 
   /**
   Reads the signals that have been received.
@@ -1029,6 +1035,7 @@ class Out extends Channel_:
     // The hardware interprets a loop count of 0 as a single iteration. Contrary to 1 it
     // is supported by all chips.
     if loop-count == 1: loop-count = 0
+    if not resource_: throw "CLOSED"
     if encoder and encoder.is-closed_: throw "ENCODER_CLOSED"
 
     do-transmit := :
@@ -1193,6 +1200,7 @@ class SynchronizationManager:
   Resets the sync manager, allowing for another synchronized write.
   */
   reset -> none:
+    if not resource_: throw "CLOSED"
     rmt-sync-manager-reset_ resource_
 
 /**
@@ -1234,10 +1242,8 @@ uart-10.set 1 --level=1 --period=uart-period
 uart-11 := rmt.Signals 2
 uart-11.set 0 --level=1 --period=uart-period
 uart-11.set 1 --level=1 --period=uart-period
-uart-start := Signals 1
-uart-start.set 0 --level=0 --period=uart-period
 
-encoder := Encoder
+encoder := rmt.Encoder
     --msb=false  // UART is LSB first.
     --start=uart-start
     --between=uart-between
@@ -1359,7 +1365,7 @@ class Encoder:
     remove-finalizer this
 
   bake_ bytes/ByteArray:
-    if is-closed_: throw "ALREADY_CLOSED"
+    if is-closed_: throw "CLOSED"
     if resource_: return
     resource_ = rmt-encoder-new_ resource-freeing-module_ bytes
 

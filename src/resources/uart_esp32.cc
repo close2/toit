@@ -173,17 +173,6 @@ class UartResourceGroup : public ResourceGroup {
   UartResourceGroup(Process* process, EventSource* event_source)
       : ResourceGroup(process, event_source){}
 
-  void on_unregister_resource(Resource* r) override {
-    auto uart_res = reinterpret_cast<UartResource*>(r);
-#ifdef CONFIG_ESP_CONSOLE_UART
-    if (uart_res->is_console()) {
-      console_uart_port.put(uart_res->port());
-      return;
-    }
-#endif
-    uart_ports.put(uart_res->port());
-  }
-
   uint32 on_event(Resource* r, word data, uint32 state) override;
 };
 
@@ -202,6 +191,15 @@ UartResource::~UartResource() {
   }
   // Release any GPIO pins this port reserved.
   owned_pins_.release();
+  // Only return the port now that its driver is gone. Otherwise another process
+  // could take the port and fail to install its driver, or lose it again.
+#ifdef CONFIG_ESP_CONSOLE_UART
+  if (is_console_) {
+    console_uart_port.put(port_);
+    return;
+  }
+#endif
+  uart_ports.put(port_);
 }
 
 bool UartResource::receive_event(word* data) {
@@ -265,6 +263,24 @@ uint32 UartResourceGroup::on_event(Resource* r, word data, uint32 state) {
 
 MODULE_IMPLEMENTATION(uart, MODULE_UART)
 
+// Calls `uart_driver_install`, but reports a lack of memory as such.
+// The driver returns `ESP_FAIL` for failed allocations and for invalid arguments. Our
+// arguments are always valid.
+static esp_err_t install_driver(uart_port_t port,
+                                int rx_buffer_size,
+                                int tx_buffer_size,
+                                int queue_size,
+                                QueueHandle_t* queue,
+                                int interrupt_flags) {
+  esp_err_t err = uart_driver_install(port,
+                                      rx_buffer_size,
+                                      tx_buffer_size,
+                                      queue_size,
+                                      queue,
+                                      interrupt_flags);
+  return err == ESP_FAIL ? ESP_ERR_NO_MEM : err;
+}
+
 #ifdef CONFIG_ESP_CONSOLE_UART
 static int console_uart_users = 0;
 static QueueHandle_t console_uart_queue = null;
@@ -293,12 +309,12 @@ esp_err_t console_uart_acquire(int rx_buffer_size, int tx_buffer_size, QueueHand
     .result = ESP_FAIL,
   };
   SystemEventSource::instance()->run([&args]() -> void {
-    args.result = uart_driver_install(args.port,
-                                      args.rx_buffer_size,
-                                      args.tx_buffer_size,
-                                      UART_QUEUE_SIZE,
-                                      &console_uart_queue,
-                                      ESP_INTR_FLAG_SHARED | ESP_INTR_FLAG_LEVEL2 | ESP_INTR_FLAG_LEVEL1);
+    args.result = install_driver(args.port,
+                                 args.rx_buffer_size,
+                                 args.tx_buffer_size,
+                                 UART_QUEUE_SIZE,
+                                 &console_uart_queue,
+                                 ESP_INTR_FLAG_SHARED | ESP_INTR_FLAG_LEVEL2 | ESP_INTR_FLAG_LEVEL1);
   });
   if (args.result != ESP_OK) return args.result;
 
@@ -432,7 +448,7 @@ PRIMITIVE(create) {
     // It's theoretically possible to share pins for TX and RX, but that could
     // damage the hardware, if the pins aren't configured for open-drain and pull-up.
     // For now we just disallow it.
-    UNIMPLEMENTED();
+    FAIL(INVALID_ARGUMENT);
   }
   if (rts >= 0 && !GPIO_IS_VALID_OUTPUT_GPIO(rts)) FAIL(INVALID_ARGUMENT);
   if (cts >= 0 && !GPIO_IS_VALID_GPIO(cts)) FAIL(INVALID_ARGUMENT);
@@ -517,12 +533,12 @@ PRIMITIVE(create) {
   // Install the ISR on the SystemEventSource's main thread that runs on core 0,
   // to allocate the interrupts on core 0.
   SystemEventSource::instance()->run([&]() -> void {
-    err = uart_driver_install(args.port,
-                              args.rx_buffer_size,
-                              args.tx_buffer_size,
-                              args.queue_size,
-                              args.queue,
-                              args.interrupt_flags);
+    err = install_driver(args.port,
+                         args.rx_buffer_size,
+                         args.tx_buffer_size,
+                         args.queue_size,
+                         args.queue,
+                         args.interrupt_flags);
   });
   if (err != ESP_OK) return Primitive::os_error(err, process);
   Defer uninstall_driver { [&] { if (!handed_to_resource) uart_driver_delete(port); } };
@@ -696,6 +712,8 @@ PRIMITIVE(write) {
 
   if (from < 0 || from > to || to > data.length()) FAIL(OUT_OF_RANGE);
   if (break_length < 0 || break_length >= 256) FAIL(OUT_OF_RANGE);
+  // Without a tx pin there is no buffer. The caller would wait forever for room.
+  if (uart->tx_buffer_size() == 0) FAIL(UNSUPPORTED);
 
   size_t to_write = to - from;
   size_t MAX_CHUNK_SIZE = uart->tx_buffer_size() / 4;

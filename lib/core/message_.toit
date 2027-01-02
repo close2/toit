@@ -82,20 +82,42 @@ A reply handler that runs out of memory (it could not grow its stack or
 */
 pending-rpc-reply_/Array_? := null
 
+/**
+The monitor that is being notified, until all its tasks have been woken.
+
+Like $pending-rpc-reply_, this avoids losing a message when its handler runs out
+  of memory: the tasks waiting for a timer or for the state of a resource would
+  wait forever. Notifying a monitor twice is harmless, since the tasks check what
+  they are waiting for again.
+*/
+pending-notification_/__Monitor__? := null
+
 // We cache a message processor, so we don't have to keep allocating
 // new tasks for processing messages all the time.
 message-processor_/MessageProcessor_ := MessageProcessor_ null
+
+/**
+The number of messages that $process-messages_ handles before it lets the tasks
+  of this process run.
+*/
+MESSAGES-PER-TURN_ ::= 16
 
 /**
 Processes the incoming messages sent to tasks in this process.
 
 If we're already processing messages in another task, there is
   no need to take any action here.
+
+Returns when there are no messages left. If a task is ready to run, already returns
+  after $MESSAGES-PER-TURN_ messages. Otherwise the tasks would never run if other
+  processes send messages faster than this process handles them. They couldn't even
+  close the resource that sends the messages. This also applies to the current task,
+  unless it is waiting.
 */
 process-messages_:
   if is-processing-messages_: return
   // Without messages the loop below would do nothing (and need no try).
-  if not pending-rpc-reply_ and not task-has-messages_: return
+  if not pending-rpc-reply_ and not pending-notification_ and not task-has-messages_: return
   is-processing-messages_ = true
 
   try:
@@ -104,7 +126,16 @@ process-messages_:
       critical-do --no-respect-deadline:
         MessageProcessor_.invoke-handler SYSTEM-RPC-REPLY_ pending
       pending-rpc-reply_ = null
+    notification := pending-notification_
+    if notification:
+      notification.notify_
+      pending-notification_ = null
+    handled := 0
     while task-has-messages_:
+      if handled >= MESSAGES-PER-TURN_:
+        self := Task_.current
+        if self.state_ == Task_.STATE-RUNNING or not identical self self.next-running_: break
+      handled++
       message := task-receive-message_
       // Recorded before anything else that can run out of memory.
       if message is Array_ and message[0] == SYSTEM-RPC-REPLY_:
@@ -112,7 +143,9 @@ process-messages_:
       if message is __Monitor__:
         // Runs inline and must not block: this loop is the only reader
         // of the messages, including the ones that would unblock it.
+        pending-notification_ = message
         message.notify_
+        pending-notification_ = null
         continue
       else if not message:
         // Under certain conditions messages can be canceled while
@@ -127,7 +160,10 @@ process-messages_:
       critical-do --no-respect-deadline:
         if message is Array_:
           type := message[0]
-          if type == SYSTEM-RPC-REQUEST_ or type == SYSTEM-RPC-REPLY_:
+          if type == SYSTEM-RPC-REQUEST_
+              or type == SYSTEM-RPC-REPLY_
+              or type == SYSTEM-RPC-CANCEL_:
+            // These handlers never block, so they don't need another task.
             MessageProcessor_.invoke-handler type message
             pending-rpc-reply_ = null
           else:
@@ -162,7 +198,12 @@ monitor MessageProcessor_:
           while true:
             next := message_
             if not next:
-              next = wait-for-next
+              // Waiting for more messages only avoids creating a new task. If there
+              // isn't enough memory for that, the task ends. An uncaught
+              // exception would end the whole program.
+              catch: wait-for-next
+              // If we got a message, we must deal with it even if we timed out.
+              next = message_
               if not next: break
             try:
               invoke-handler next[0] next
@@ -192,9 +233,9 @@ monitor MessageProcessor_:
     // the caller). The reply handler drops malformed replies without
     // throwing, so it only fails when this process is out of memory.
     if type == SYSTEM-RPC-REPLY_
-        and (exception == "OUT_OF_MEMORY"
-            or exception == "ALLOCATION_FAILED"
-            or exception == "MALLOC_FAILED"):
+        and (identical exception "OUT_OF_MEMORY"
+            or identical exception "ALLOCATION_FAILED"
+            or identical exception "MALLOC_FAILED"):
       throw exception
 
   run message/Array_ -> bool:
@@ -210,11 +251,9 @@ monitor MessageProcessor_:
     // field. This forces it to stop when it is done with the message.
     if message_: task_ = null
 
-  wait-for-next -> Array_?:
+  wait-for-next -> none:
     deadline ::= Time.monotonic-us + IDLE-TIME-MS * 1_000
     try-await --deadline=deadline: message_ or not task_
-    // If we got a message, we must return it and deal with even if we timed out.
-    return message_
 
 task-has-messages_ -> bool:
   #primitive.core.task-has-messages
