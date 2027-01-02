@@ -87,10 +87,10 @@ class Duration implements Comparable:
   ```
   print (Duration.parse "1h2m3s")          // >> 1h2m3s
   print (Duration.parse "1h2m3.4s")        // >> 1h2m3.4s
-  print (Duration.parse "1h2m3.4s5ms")     // >> 1h2m3.4s5ms
-  print (Duration.parse "1h2m3.4s5ms6us")  // >> 1h2m3.4s5ms6us
-  print (Duration.parse "66m")             // >> 1h6m
-  print (Duration.parse "-1h")             // >> -1h
+  print (Duration.parse "1h2m3.4s5ms")     // >> 1h2m3.405s
+  print (Duration.parse "1h2m3.4s5ms6us")  // >> 1h2m3.405006s
+  print (Duration.parse "66m")             // >> 1h6m0s
+  print (Duration.parse "-1h")             // >> -1h0m0s
   ```
   */
   static parse str/string -> Duration:
@@ -246,11 +246,11 @@ class Duration implements Comparable:
   ```
   main:
     // In this example, we assume the time is 2021-04-21 15:30:35 UTC.
-    time := Time.utc --year=2021 --month=04 --day=21 --h=17 --m=45 --s=35b
+    time := Time.utc --year=2021 --month=04 --day=21 --h=17 --m=45 --s=35
     print
       Duration.until time  // >> 2h15m0s
 
-    time = Time.utc --year=2021 --month=04 --day=21 --h=14 --m=45 --s=35b
+    time = Time.utc --year=2021 --month=04 --day=21 --h=14 --m=45 --s=35
     print
       Duration.until time  // >> -45m0s
   ```
@@ -274,8 +274,15 @@ class Duration implements Comparable:
   This function may drift. If the start of the block is delayed
     (because of imprecision, or because the system was busy), then the
     subsequent executions will never catch up with the original schedule.
+  If this duration is zero or negative, calls the block again immediately, but
+    lets other tasks run in between.
   */
   periodic [block] -> none:
+    if ns_ <= 0:
+      // There is nothing to wait for, but other tasks must be able to run.
+      while true:
+        block.call
+        yield
     while true:
       run-time := Duration.of block
       // If runtime passes period we skip to start of period.
@@ -377,11 +384,11 @@ class Duration implements Comparable:
   d_12s := Duration --s=12
 
   d_5ns == d_5ns  // => true
-  d_12s == t_5ns  // => false
+  d_12s == d_5ns  // => false
   ```
   */
-  operator == other/Duration -> bool:
-    return ns_ == other.ns_
+  operator == other -> bool:
+    return other is Duration and ns_ == other.ns_
 
   /**
   Whether this duration is less than the $other.
@@ -520,7 +527,7 @@ class Duration implements Comparable:
   t_5s := Duration --s=5
 
   print -t_5s    // >> -5s
-  print -(-t_5)  // >> 5s
+  print -(-t_5s)  // >> 5s
   ```
   */
   operator -:
@@ -673,33 +680,29 @@ class TimeInfo:
     m += this.m
     s += this.s
     ns += this.ns
-    new-time := Time.local-or-utc_
-          years
-          months
-          days
-          h
-          m
-          s
-          --ms=ms
-          --us=us
-          --ns=ns
-          --is-utc=is-utc
-    return TimeInfo.__ new-time --is-utc=is-utc
+    return with_ years months days h m s --ms=ms --us=us --ns=ns --dst=null
 
-  /** Creates a new $TimeInfo with the given parameters updated. */
+  /**
+  Creates a new $TimeInfo with the given parameters updated.
+
+  If the new time is ambiguous, because the clock is set back at the end of
+    daylight saving, then $dst selects one of the two times. If $dst is null,
+    uses the time that has the same $is-dst as this instance. See
+    $(Time.local --year --month --day --h --m --s --ms --us --ns --dst).
+  */
   with --year/int=year --month/int=month --day/int=day --h/int=h --m/int=m --s/int=s --ns/int=ns --dst/bool?=null -> TimeInfo:
-    new-time := Time.local-or-utc_
-          year
-          month
-          day
-          h
-          m
-          s
-          --ms=0
-          --us=0
-          --ns=ns
-          --is-utc=is-utc
-          --dst=dst
+    return with_ year month day h m s --ms=0 --us=0 --ns=ns --dst=dst
+
+  with_ year/int month/int day/int h/int m/int s/int --ms/int --us/int --ns/int --dst/bool? -> TimeInfo:
+    if not is-utc and dst == null:
+      // Without a hint, the system is free to choose either time for an
+      // ambiguous time, which could move the time by an hour. Try to stay on the
+      // side of this instance. If the result isn't on that side, then the hint
+      // was wrong, and the time isn't ambiguous.
+      new-time := Time.local-or-utc_ year month day h m s --ms=ms --us=us --ns=ns --no-is-utc --dst=is-dst
+      result := TimeInfo.__ new-time --no-is-utc
+      if result.is-dst == is-dst: return result
+    new-time := Time.local-or-utc_ year month day h m s --ms=ms --us=us --ns=ns --is-utc=is-utc --dst=dst
     return TimeInfo.__ new-time --is-utc=is-utc
 
   /**
@@ -719,14 +722,14 @@ class TimeInfo:
         if fraction[i] != '0':
           fraction = fraction[..i + 1]
           break
-    return "$(year)-$(%02d month)-$(%02d day)T$(%02d h):$(%02d m):$(%02d s)$fraction$(is-utc ? "Z" : "")"
+    return "$(%04d year)-$(%02d month)-$(%02d day)T$(%02d h):$(%02d m):$(%02d s)$fraction$(is-utc ? "Z" : "")"
 
   /**
   Converts this instance to a date string of the form 'yyyy-mm-dd'.
   Hours, minutes and seconds are ignored.
   */
   to-iso-date-string -> string:
-    return "$year-$(%02d month)-$(%02d day)"
+    return "$(%04d year)-$(%02d month)-$(%02d day)"
 
   /** See $super. */
   stringify -> string:
@@ -958,8 +961,8 @@ class Time implements Comparable:
     return utc.stringify
 
   /** Whether this time is equal to the $other. */
-  operator == other/Time -> bool:
-    return seconds_ == other.seconds_ and ns_ == other.ns_
+  operator == other -> bool:
+    return other is Time and seconds_ == other.seconds_ and ns_ == other.ns_
 
   /** Whether this time is before the $other. */
   operator < other/Time -> bool: return (compare-to other) < 0
@@ -1065,7 +1068,7 @@ class Time implements Comparable:
     print time.to-now  // >> 3h0m0s
 
     time = Time.utc --year=2021 --month=04 --day=21 --h=18 --m=30 --s=35
-    print time.to-now  // >> --3h0m0s
+    print time.to-now  // >> -3h0m0s
   ```
   */
   to-now -> Duration:

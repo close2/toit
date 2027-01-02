@@ -195,15 +195,14 @@ Calls the given $block but throws an exception if a timeout of $ms milliseconds
   is exceeded.
 */
 with-timeout --ms/int [block]:
-  return with-timeout --us=ms*1000 block
+  return Task_.current.with-deadline_ (monotonic-deadline_ --ms=ms) block
 
 /**
 Calls the given $block but throws an exception if a timeout of $us microseconds
   is exceeded.
 */
 with-timeout --us/int [block]:
-  deadline := Time.monotonic-us + us
-  return Task_.current.with-deadline_ deadline block
+  return Task_.current.with-deadline_ (monotonic-deadline_ --us=us) block
 
 /**
 Enters and calls the given critical $block.
@@ -222,9 +221,31 @@ critical-do --respect-deadline/bool=true [block]:
   try:
     block.call
   finally:
+    // Room for the field accesses, which are calls at -O0. If they failed because
+    // of a lack of memory, the task would stay in the critical region. See
+    // the comment about running out of memory in monitor_impl_.toit.
+    __reserve-stack__ 12
     if not respect-deadline:
       self.deadline_ = deadline
     self.critical-count_--
+
+/**
+Calls the $block, which closes something that another task might be using.
+
+The current task won't be interrupted by a cancelation. It often closes things in a
+  finally block after a timeout. If its deadline has passed, or is about to pass, then
+  the $block gets $CLOSE-TIMEOUT-US_ nevertheless. It doesn't wait forever if the
+  other task never finishes.
+*/
+critical-close-do_ [block] -> none:
+  deadline := Task_.current.deadline
+  critical-do --no-respect-deadline:
+    if deadline:
+      with-timeout --us=(max (deadline - Time.monotonic-us) CLOSE-TIMEOUT-US_) block
+    else:
+      block.call
+
+CLOSE-TIMEOUT-US_ ::= 5_000_000
 
 /**
 Exits the VM with the given $status.
