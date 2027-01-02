@@ -13,7 +13,7 @@
 // The license can be found in the file `LICENSE` in the top level
 // directory of this repository.
 
-#if !defined(CONFIG_IDF_TARGET_ESP32P4)
+#if !defined(CONFIG_IDF_TARGET_ESP32P4) && (defined(CONFIG_TOIT_ENABLE_WIFI) || defined(CONFIG_TOIT_ENABLE_ESPNOW))
 #include <esp_wifi.h>
 #endif
 
@@ -25,7 +25,7 @@ const int kInvalidWifiEspnow = -1;
 
 extern ResourcePool<int, kInvalidWifiEspnow> wifi_espnow_pool;
 
-#if !defined(CONFIG_IDF_TARGET_ESP32P4)
+#if !defined(CONFIG_IDF_TARGET_ESP32P4) && (defined(CONFIG_TOIT_ENABLE_WIFI) || defined(CONFIG_TOIT_ENABLE_ESPNOW))
 // Variants of the ESP-IDF functions that keep track of the state of the driver,
 // which WiFi and ESP-NOW share. The initialization returns ESP_ERR_NO_MEM before
 // it allocates anything if there isn't enough memory for all of it.
