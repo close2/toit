@@ -131,6 +131,15 @@ is-snapshot-bundle bits/ByteArray -> bool:
   catch: return SnapshotBundle.is-bundle-content bits
   return false
 
+/**
+Decodes the snapshot $content of the file $path.
+Aborts if the file is damaged, for example because it is incomplete.
+*/
+decode-snapshot-bundle content/ByteArray --path/string --ui/cli.Ui -> SnapshotBundle:
+  exception := catch: return SnapshotBundle path content
+  ui.abort "The snapshot '$path' is damaged ($exception)."
+  unreachable
+
 pad bits/ByteArray alignment/int -> ByteArray:
   size := bits.size
   padded-size := round-up size alignment
@@ -151,6 +160,19 @@ read-file path/string --ui/cli.Ui [block]:
     block.call (io.Reader.adapt stream)
   finally:
     stream.close
+
+/**
+Reads the device configuration, which is a JSON or a UBJSON file.
+
+Returns the configuration encoded as UBJSON.
+*/
+read-config path/string --ui/cli.Ui -> ByteArray:
+  content := read-file path --ui=ui
+  exception := catch: ubjson.decode content
+  if not exception: return content
+  exception = catch: return ubjson.encode (json.decode content)
+  ui.abort "The config '$path' is neither valid JSON nor valid UBJSON ($exception)."
+  unreachable
 
 write-file path/string --ui/cli.Ui [block] -> none:
   stream/file.Stream? := null
@@ -512,6 +534,10 @@ get-container-name invocation/cli.Invocation -> string:
     ui.abort "Cannot install container with an empty name."
   if name.size > 14:
     ui.abort "Cannot install container with a name longer than 14 characters."
+  // The envelope is an 'ar' archive. Names are padded with spaces there, and can be
+  // terminated by a '/', so readers remove these characters from the end.
+  if name.ends-with "/" or name.ends-with " ":
+    ui.abort "Cannot install container with a name that ends with '/' or a space."
   return name
 
 is-system-name name/string -> bool:
@@ -535,7 +561,9 @@ container-install invocation/cli.Invocation -> none:
 
   update-envelope invocation: | envelope/Envelope |
     if is-snapshot:
-      bundle := SnapshotBundle name image-data
+      bundle := decode-snapshot-bundle image-data --path=image-path --ui=ui
+      if not bundle.has-source-map:
+        ui.abort "Cannot install '$image-path', because it was compiled with '--strip'."
       if bundle.sdk-version != envelope.sdk-version:
         ui.abort "Snapshot was built by SDK $bundle.sdk-version, but envelope is for SDK $envelope.sdk-version."
     else:
@@ -575,8 +603,11 @@ container-extract invocation/cli.Invocation -> none:
   write-file invocation["output"] --ui=ui: it.write entry
 
 container-uninstall invocation/cli.Invocation -> none:
+  ui := invocation.cli.ui
   name := get-container-name invocation
   update-envelope invocation: | envelope/Envelope |
+    if not envelope.entries.contains name:
+      ui.emit --warning "The envelope doesn't have a container '$name'."
     envelope.entries.remove name
     envelope.entries.remove "+$name"
 
@@ -690,13 +721,17 @@ property-get invocation/cli.Invocation -> none:
 
   entries := envelope.entries
   entry := entries.get AR-ENTRY-PROPERTIES
-  if not entry: return
+  if not entry:
+    if key: ui.emit --warning "No such property: $key"
+    return
 
   properties := json.decode entry
   result := null
   if key:
     if properties.contains key:
       result = properties.get key
+    else:
+      ui.emit --warning "No such property: $key"
   else:
     filtered := properties.filter: not it.starts-with "\$"
     ui.emit --result (json.stringify filtered)
@@ -708,6 +743,8 @@ property-get invocation/cli.Invocation -> none:
 
 property-remove invocation/cli.Invocation -> none:
   properties-update-with-key invocation: | properties/Map? key/string |
+    if not properties or not properties.contains key:
+      invocation.cli.ui.emit --warning "No such property: $key"
     if properties: properties.remove key
     properties
 
@@ -722,7 +759,7 @@ property-set invocation/cli.Invocation -> none:
   properties-update-with-key invocation: | properties/Map? key/string |
     if key == "uuid":
       exception := catch: Uuid.parse value
-      if exception: throw "cannot parse uuid: $value ($exception)"
+      if exception: invocation.cli.ui.abort "Not a valid UUID: '$value'."
     properties = properties or {:}
     properties[key] = value
     properties
@@ -734,9 +771,10 @@ properties-update envelope/Envelope [block] -> none:
   if properties: envelope.entries[AR-ENTRY-PROPERTIES] = json.encode properties
 
 properties-update-with-key invocation/cli.Invocation [block] -> none:
+  ui := invocation.cli.ui
   key/string := invocation["key"]
-  if key.starts-with "\$": throw "property keys cannot start with \$"
-  if key == "sdk-version": throw "cannot update sdk-version property"
+  if key.starts-with "\$": ui.abort "Property keys cannot start with \$."
+  if key == "sdk-version": ui.abort "The 'sdk-version' property cannot be changed."
   update-envelope invocation: | envelope/Envelope |
     properties-update envelope: | properties/Map? |
       block.call properties key
@@ -768,8 +806,8 @@ extract-cmd -> cli.Command:
           firmware upgrades.
         - ubjson: a UBJSON encoding suitable for incremental updates.
 
-        The '--partition-table' and '--partition' option can only be used
-        for ESP32 envelopes with format 'image'. The '--partition-table'
+        The '--partitions' and '--partition' option can only be used
+        for ESP32 envelopes with format 'image'. The '--partitions'
         replaces the partition table that is in the envelope, and the
         '--partition' option replaces partitions or adds custom partitions
         to the image. See the 'flash' command for more details.
@@ -832,15 +870,13 @@ extract invocation/cli.Invocation -> none:
   partitions-args/List := invocation["partition"]
   if partition-table-path or not partitions-args.is-empty:
     if envelope.kind != Envelope.KIND-ESP32:
-      ui.abort "The '--partition-table' and '--partition' options can only be used for ESP32 envelopes."
+      ui.abort "The '--partitions' and '--partition' options can only be used for ESP32 envelopes."
     if invocation["format"] != "image" and invocation["format"] != "qemu":
-      ui.abort "The '--partition-table' and '--partition' options can only be used with the 'image' format."
+      ui.abort "The '--partitions' and '--partition' options can only be used with the 'image' format."
 
   config-encoded := ByteArray 0
   if config-path:
-    config-encoded = read-file config-path --ui=ui
-    exception := catch: ubjson.decode config-encoded
-    if exception: config-encoded = ubjson.encode (json.decode config-encoded)
+    config-encoded = read-config config-path --ui=ui
 
   if envelope.kind == Envelope.KIND-ESP32:
     extract-esp32 invocation envelope --config-encoded=config-encoded
@@ -883,7 +919,7 @@ extract-esp32 -> none
 
   format := invocation["format"]
   if format == "tar":
-    throw "unsupported format for ESP32 envelope: '$format'"
+    ui.abort "The format '$format' is not supported for ESP32 envelopes."
 
   if format == "elf":
     if not config-encoded.is-empty:
@@ -924,11 +960,11 @@ extract-host invocation/cli.Invocation envelope/Envelope --config-encoded/ByteAr
   output-path := invocation[OPTION-OUTPUT]
   system-uuid := sdk-version-uuid --sdk-version=envelope.sdk-version
 
+  ui := invocation.cli.ui
   format := invocation["format"]
   if format != "tar" and format != "binary" and format != "ubjson":
-    throw "unsupported format for host envelope: '$format'"
+    ui.abort "The format '$format' is not supported for host envelopes."
 
-  ui := invocation.cli.ui
   entries := envelope.entries
   flags := get-flags envelope
   run-image := entries.get AR-ENTRY-HOST-RUN-IMAGE
@@ -1412,10 +1448,18 @@ build-esp32-image invocation/cli.Invocation envelope/Envelope --config-encoded/B
     ui.abort "Firmware is too big to fit in designated partition ($firmware-bin.size > $app-partition.size)"
   partitions[app-partition-offset] = firmware-bin
 
+  // The device alternates between the OTA partitions when it is updated.
+  partition-table.partitions.do: | partition/Partition |
+    is-ota := partition.type == Partition.TYPE-APP and
+        PartitionTable.PARTITION-SUBTYPE-APP-OTA-0 <= partition.subtype < PartitionTable.PARTITION-SUBTYPE-APP-TEST
+    if is-ota and firmware-bin.size > partition.size:
+      ui.emit --warning
+          "Partition '$partition.name' is too small for this firmware ($firmware-bin.size > $partition.size). The device can't be updated to a firmware of this size."
+
   chip := binary.chip-name
   write.call partitions chip flashing
 
-find-esptool_ -> List:
+find-esptool_ --ui/cli.Ui -> List:
   bin-extension := ?
   bin-name := system.program-path
   if platform == system.PLATFORM-WINDOWS:
@@ -1449,9 +1493,10 @@ find-esptool_ -> List:
     if exit-value == 0:
       location := pipe.backticks "/bin/sh" "-c" "command -v esptool.py"
       return ["python3", location.trim]
-  throw "cannot find esptool"
+  ui.abort "Cannot find 'esptool'. Install it, or set the environment variable 'ESPTOOL_PATH' to its path."
+  unreachable
 
-find-ectool_ -> string:
+find-ectool_ --ui/cli.Ui -> string:
   bin-extension := ?
   bin-name := system.program-path
   if platform == system.PLATFORM-WINDOWS:
@@ -1482,7 +1527,8 @@ find-ectool_ -> string:
     catch:
       pipe.backticks ectool "--help"
       return ectool
-  throw "cannot find ectool"
+  ui.abort "Cannot find 'ectool'. Install it, or set the environment variable 'ECTOOL_PATH' to its path."
+  unreachable
 
 tool-cmd -> cli.Command:
   return cli.Command "tool"
@@ -1504,7 +1550,7 @@ esptool-cmd -> cli.Command:
 
 esptool invocation/cli.Invocation -> none:
   ui := invocation.cli.ui
-  esptool := find-esptool_
+  esptool := find-esptool_ --ui=ui
   command := esptool.join " "
   version := pipe.backticks (esptool + ["version"])
 
@@ -1526,7 +1572,7 @@ ectool-cmd -> cli.Command:
 
 ectool-info invocation/cli.Invocation -> none:
   ui := invocation.cli.ui
-  ectool := find-ectool_
+  ectool := find-ectool_ --ui=ui
   if ui.wants-structured:
     ui.emit --result {"command": ectool}
   else:
@@ -1618,18 +1664,16 @@ flash invocation/cli.Invocation -> none:
 
   if platform != system.PLATFORM-WINDOWS:
     stat := file.stat port
-    if not stat or stat[file.ST-TYPE] != file.CHARACTER-DEVICE:
-      throw "cannot open port '$port'"
+    if not stat: ui.abort "The port '$port' doesn't exist. Is the device connected?"
+    if stat[file.ST-TYPE] != file.CHARACTER-DEVICE: ui.abort "Not a serial port: '$port'."
 
   // Resolve the external tool before building the image or creating temporary
   // partition files, so a missing esptool fails without leaving file output.
-  esptool := find-esptool_
+  esptool := find-esptool_ --ui=ui
 
   config-encoded := ByteArray 0
   if config-path:
-    config-encoded = read-file config-path --ui=ui
-    exception := catch: ubjson.decode config-encoded
-    if exception: config-encoded = ubjson.encode (json.decode config-encoded)
+    config-encoded = read-config config-path --ui=ui
 
   build-esp32-image invocation envelope --config-encoded=config-encoded
       --write=: | partitions/Map chip/string flashing/Map |
@@ -1693,13 +1737,11 @@ flash-ec618 invocation/cli.Invocation envelope/Envelope -> none:
 
   // Resolve the external tool before building the image or creating the
   // temporary binpkg, so a missing ectool fails without leaving file output.
-  ectool := find-ectool_
+  ectool := find-ectool_ --ui=ui
 
   config-encoded := ByteArray 0
   if config-path:
-    config-encoded = read-file config-path --ui=ui
-    exception := catch: ubjson.decode config-encoded
-    if exception: config-encoded = ubjson.encode (json.decode config-encoded)
+    config-encoded = read-config config-path --ui=ui
 
   firmware-bin := extract-binary-ec618 envelope --config-encoded=config-encoded --ui=ui
 
@@ -2058,35 +2100,40 @@ class Envelope:
   word-size/int
   entries/Map ::= {:}
 
-  constructor.load .path/string --ui/cli.Ui:
+  static load path/string --ui/cli.Ui -> Envelope:
+    read-file path --ui=ui: | reader/io.Reader |
+      exception := catch: return Envelope.load_ path reader
+      ui.abort "Not a valid envelope: '$path' ($exception)."
+    unreachable
+
+  constructor.load_ .path/string reader/io.Reader:
     version_ = -1
     sdk-version = ""
     kind = -1
     word-size = -1
-    read-file path --ui=ui: | reader/io.Reader |
-      ar := ar.ArReader reader
-      while file := ar.next:
-        if file.name == AR-ENTRY-INFO:
-          version_ = validate file.content
-        else if file.name == AR-ENTRY-METADATA:
-          metadata := json.decode file.content
-          sdk-version = metadata[META-SDK-VERSION]
-          kind-string := metadata[META-KIND]
-          if kind-string == KIND-STRING-ESP32:
-            kind = KIND-ESP32
-          else if kind-string == KIND-STRING-HOST:
-            kind = KIND-HOST
-          else if kind-string == KIND-STRING-EC618:
-            kind = KIND-EC618
-          else if kind-string == KIND-STRING-ZEPHYR:
-            kind = KIND-ZEPHYR
-          else:
-            throw "unsupported kind: $kind-string"
-          word-size = metadata[META-WORD-SIZE]
+    ar := ar.ArReader reader
+    while file := ar.next:
+      if file.name == AR-ENTRY-INFO:
+        version_ = validate file.content
+      else if file.name == AR-ENTRY-METADATA:
+        metadata := json.decode file.content
+        sdk-version = metadata[META-SDK-VERSION]
+        kind-string := metadata[META-KIND]
+        if kind-string == KIND-STRING-ESP32:
+          kind = KIND-ESP32
+        else if kind-string == KIND-STRING-HOST:
+          kind = KIND-HOST
+        else if kind-string == KIND-STRING-EC618:
+          kind = KIND-EC618
+        else if kind-string == KIND-STRING-ZEPHYR:
+          kind = KIND-ZEPHYR
         else:
-          entries[file.name] = file.content
-    if version_ == -1: throw "cannot open envelope - missing info entry"
-    if sdk-version == "": throw "cannot open envelope - missing or corrupt metadata entry"
+          throw "unsupported kind: $kind-string"
+        word-size = metadata[META-WORD-SIZE]
+      else:
+        entries[file.name] = file.content
+    if version_ == -1: throw "missing info entry"
+    if sdk-version == "": throw "missing or corrupt metadata entry"
     if kind == KIND-ZEPHYR:
       if (version_ != ENVELOPE-FORMAT-VERSION-ZEPHYR and
           version_ != ENVELOPE-FORMAT-VERSION-ZEPHYR-NRF5340) or word-size != 4:
@@ -2139,16 +2186,16 @@ class Envelope:
 
   static validate info/ByteArray -> int:
     if info.size < INFO-ENTRY-SIZE:
-      throw "cannot open envelope - malformed"
+      throw "malformed info entry"
     marker := LITTLE-ENDIAN.uint32 info 0
     version := LITTLE-ENDIAN.uint32 info 4
     if marker != MARKER:
-      throw "cannot open envelope - malformed"
+      throw "malformed info entry"
     if version != ENVELOPE-FORMAT-VERSION-ESP32-HOST and
         version != ENVELOPE-FORMAT-VERSION-EC618 and
         version != ENVELOPE-FORMAT-VERSION-ZEPHYR and
         version != ENVELOPE-FORMAT-VERSION-ZEPHYR-NRF5340:
-      throw "cannot open envelope - unsupported version $version"
+      throw "unsupported version $version"
     return version
 
 class RelocationInformation:
