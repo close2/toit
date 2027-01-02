@@ -63,6 +63,14 @@ KQueueEventSource::KQueueEventSource()
   fcntl(fds[0], F_SETFD, FD_CLOEXEC);
   fcntl(fds[1], F_SETFD, FD_CLOEXEC);
 
+  // If a subprocess inherited the write end, then closing it here wouldn't stop
+  // the event thread.
+  for (int fd : fds) {
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) {
+      FATAL("failed configuring pipe file descriptors: %d", errno)
+    }
+  }
+
   control_read_ = fds[0];
   control_write_ = fds[1];
 
@@ -96,7 +104,9 @@ void KQueueEventSource::on_unregister_resource(Locker& locker, Resource* r) {
   struct kevent event;
   EV_SET(&event, id, EVFILT_READ, EV_DELETE, 0, 0, null);
   int ret = kevent(kqueue_fd_, &event, 1, null, 0, null);
-  if (ret != 0) FATAL("failed removing event/read: %d for id %d (errno %d)", ret, id, errno);
+  // The system removes the events itself if it revokes the file descriptor, for
+  // example when a terminal is closed.
+  if (ret != 0 && errno != ENOENT) FATAL("failed removing event/read: %d for id %d (errno %d)", ret, id, errno);
 
   if (is_writable_fd(id)) {
     EV_SET(&event, id, EVFILT_WRITE, EV_DELETE, 0, 0, null);
